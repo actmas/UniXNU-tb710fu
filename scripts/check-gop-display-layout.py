@@ -35,7 +35,24 @@ def check_generated_display():
     missing = [marker for marker in required if marker not in transformed]
     if missing:
         raise SystemExit('generated scanout omits plane-base handling: ' + ', '.join(missing))
-    return len(required)
+    ordered_hooks = (
+        'const void *sourcePixels=(const void *)(sourceAddress+sourceOffset);',
+        'flush_dcache64((addr64_t)source->getVirtualAddress(),',
+        'const uint64_t sampleFrame=native_legacy_gop_sample_begin(',
+        'if(!native_legacy_copy_pixels(',
+        '__asm__ volatile("dsb sy"',
+        'if(sampleFrame)native_legacy_gop_sample_end(',
+        'OSSafeReleaseNULL(source);transferred=true;countFormat(8);',
+    )
+    index = 0
+    for hook in ordered_hooks:
+        index = transformed.find(hook, index)
+        if index == -1:
+            break
+        index += len(hook)
+    if index == -1:
+        raise SystemExit('pixel sampling must surround the CPU copy and finish before the mappings are released')
+    return len(required) + 1
 
 
 def main():

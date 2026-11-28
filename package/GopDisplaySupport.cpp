@@ -63,6 +63,80 @@ bool gFrameLogged;
 bool gRetireLogged;
 uint32_t gSwapStagesSeen;
 
+/* Relative positions in thousandths of the active image. Keep samples outside
+ * the password field and report counts, never pixel values or addresses. */
+struct PixelSampleRegion {
+    const char *name;
+    uint16_t left, right, top, bottom;
+};
+constexpr PixelSampleRegion kPixelSampleRegions[] = {
+    {"upper-center", 420, 580, 70, 280},
+    {"menu-right", 850, 985, 4, 19},
+    {"center", 400, 600, 325, 420},
+    {"background", 50, 180, 320, 820},
+};
+constexpr unsigned kPixelSampleGrid = 4;
+constexpr unsigned kPixelSamplesPerRegion = kPixelSampleGrid * kPixelSampleGrid;
+constexpr unsigned kPixelSampleRegionCount = sizeof(kPixelSampleRegions) / sizeof(*kPixelSampleRegions);
+constexpr unsigned kPixelSampleCount = kPixelSampleRegionCount * kPixelSamplesPerRegion;
+struct PixelSampleCounts {
+    unsigned sourceBlack, scanoutBlack, sourceGreen, scanoutGreen;
+    unsigned sourceChanged, scanoutMismatch;
+};
+struct PixelSampleResult {
+    uint64_t frame, timeUs, sourceStride, sourceOffset, scanoutStride;
+    uint32_t format, width, height;
+    PixelSampleCounts counts[kPixelSampleRegionCount];
+};
+uint32_t gPixelSampleEnabled;
+uint64_t gPixelSampleFrame;
+uint32_t gPixelSampleLocked;
+PixelSampleResult gPixelSampleResult;
+uint64_t gPixelSampleReports;
+uint64_t gPixelSampleChangedFrames;
+uint64_t gPixelSampleMismatchFrames;
+
+bool pixelSampleLayout(const volatile void *address, uint64_t length, uint64_t stride,
+                       uint32_t width, uint32_t height)
+{
+    const uint64_t rowBytes = uint64_t(width) * sizeof(uint32_t);
+    return address && width && height && rowBytes <= length && rowBytes <= stride &&
+           height - 1 <= (length - rowBytes) / stride && length <= UINTPTR_MAX - uintptr_t(address);
+}
+
+void pixelSamplePoint(unsigned region, unsigned point, uint32_t width, uint32_t height,
+                      uint64_t &x, uint64_t &y)
+{
+    const auto &r = kPixelSampleRegions[region];
+    const unsigned column = point % kPixelSampleGrid;
+    const unsigned row = point / kPixelSampleGrid;
+    x = uint64_t(width) * (r.left + (r.right - r.left) * column / (kPixelSampleGrid - 1)) / 1000;
+    y = uint64_t(height) * (r.top + (r.bottom - r.top) * row / (kPixelSampleGrid - 1)) / 1000;
+}
+
+bool pixelSampleBlack(uint32_t pixel)
+{
+    return (pixel & 0x00f8f8f8u) == 0;
+}
+
+bool pixelSampleGreen(uint32_t pixel)
+{
+    const unsigned red = (pixel >> 16) & 0xff;
+    const unsigned green = (pixel >> 8) & 0xff;
+    const unsigned blue = pixel & 0xff;
+    return green >= 32 && green > red + 16 && green > blue + 16;
+}
+
+bool lockPixelSampleResult()
+{
+    return !__atomic_exchange_n(&gPixelSampleLocked, 1, __ATOMIC_ACQUIRE);
+}
+
+void unlockPixelSampleResult()
+{
+    __atomic_store_n(&gPixelSampleLocked, 0, __ATOMIC_RELEASE);
+}
+
 /* The swap lifecycle counters live in the generated NativeLegacyDisplay
  * translation unit (extern "C" globals, so the same link unit resolves them):
  *   native_legacy_swapstat[0..15]  validated, kicks, in-flight, not-ready,
@@ -403,6 +477,9 @@ extern "C" bool native_legacy_gop_mapping_observed(IOService *display, IOMemoryM
     if (!display || !mapping || !width || !height) {
         return false;
     }
+    uint32_t sample = 0;
+    PE_parse_boot_argn("tb710fu-gop-sample", &sample, sizeof(sample));
+    __atomic_store_n(&gPixelSampleEnabled, sample == 1, __ATOMIC_RELAXED);
     return mapping->getVirtualAddress() != 0 && mapping->getLength() != 0;
 }
 
@@ -553,6 +630,68 @@ extern "C" void native_legacy_copy_timing_observed(uint64_t ticks, uint64_t byte
     (void)bytes;
 }
 
+extern "C" uint64_t native_legacy_gop_sample_begin(uint32_t *before, unsigned capacity,
+    const void *source, uint64_t sourceBytes, uint64_t sourceStride,
+    const volatile void *scanout, uint64_t scanoutBytes, uint64_t scanoutStride,
+    uint32_t width, uint32_t height)
+{
+    if (!__atomic_load_n(&gPixelSampleEnabled, __ATOMIC_RELAXED)) return 0;
+    const uint64_t frame = __atomic_add_fetch(&gPixelSampleFrame, 1, __ATOMIC_RELAXED);
+    if (frame > 4 && frame % 16) return 0;
+    if (!before || capacity < kPixelSampleCount || ((uintptr_t(scanout) | scanoutStride) & 3) != 0 ||
+        !pixelSampleLayout(source, sourceBytes, sourceStride, width, height) ||
+        !pixelSampleLayout(scanout, scanoutBytes, scanoutStride, width, height)) return 0;
+
+    const auto *sourceBytesAt = static_cast<const uint8_t *>(source);
+    for (unsigned region = 0; region < kPixelSampleRegionCount; ++region) {
+        for (unsigned point = 0; point < kPixelSamplesPerRegion; ++point) {
+            uint64_t x, y;
+            pixelSamplePoint(region, point, width, height, x, y);
+            memcpy(&before[region * kPixelSamplesPerRegion + point],
+                   sourceBytesAt + y * sourceStride + x * sizeof(uint32_t), sizeof(uint32_t));
+        }
+    }
+    return frame;
+}
+
+// Called after the scanout store barrier, before the swap retires and while both maps are live.
+extern "C" void native_legacy_gop_sample_end(uint64_t frame, uint64_t timeUs, const uint32_t *before,
+    const void *source, uint64_t sourceStride, uint64_t sourceOffset, uint32_t format,
+    const volatile void *scanout, uint64_t scanoutStride, uint32_t width, uint32_t height)
+{
+    const auto *sourceBytesAt = static_cast<const uint8_t *>(source);
+    const auto *scanoutBytesAt = static_cast<const volatile uint8_t *>(scanout);
+    PixelSampleResult result = {frame, timeUs, sourceStride, sourceOffset, scanoutStride, format, width, height, {}};
+    bool sourceChanged = false, scanoutMismatch = false;
+    for (unsigned region = 0; region < kPixelSampleRegionCount; ++region) {
+        auto &counts = result.counts[region];
+        for (unsigned point = 0; point < kPixelSamplesPerRegion; ++point) {
+            uint64_t x, y;
+            pixelSamplePoint(region, point, width, height, x, y);
+            const uint32_t first = before[region * kPixelSamplesPerRegion + point];
+            uint32_t after;
+            const uint64_t column = x * sizeof(uint32_t);
+            memcpy(&after, sourceBytesAt + y * sourceStride + column, sizeof(after));
+            const auto *target = reinterpret_cast<const volatile uint32_t *>(scanoutBytesAt + y * scanoutStride + column);
+            const uint32_t scanned = *target;
+            counts.sourceBlack += pixelSampleBlack(first);
+            counts.scanoutBlack += pixelSampleBlack(scanned);
+            counts.sourceGreen += pixelSampleGreen(first);
+            counts.scanoutGreen += pixelSampleGreen(scanned);
+            counts.sourceChanged += first != after;
+            counts.scanoutMismatch += first == after && first != scanned;
+        }
+        sourceChanged |= counts.sourceChanged != 0;
+        scanoutMismatch |= counts.scanoutMismatch != 0;
+    }
+    if (!lockPixelSampleResult()) return;
+    gPixelSampleResult = result;
+    ++gPixelSampleReports;
+    gPixelSampleChangedFrames += sourceChanged;
+    gPixelSampleMismatchFrames += scanoutMismatch;
+    unlockPixelSampleResult();
+}
+
 extern "C" void native_legacy_retirement_observed(IOService *display)
 {
     gRetirements = gRetirements + 1;
@@ -600,6 +739,25 @@ extern "C" void tb710fu_gop_display_report(void)
            native_legacy_direct[9], native_legacy_direct[5], native_legacy_direct[11],
            native_legacy_direct[12], native_legacy_direct[13],
            native_legacy_surfaces[0], native_legacy_surfaces[1]);
+
+    if (!__atomic_load_n(&gPixelSampleEnabled, __ATOMIC_RELAXED) || !lockPixelSampleResult()) return;
+    const auto sample = gPixelSampleResult;
+    const uint64_t reports = gPixelSampleReports;
+    const uint64_t sourceChanged = gPixelSampleChangedFrames;
+    const uint64_t scanoutMismatch = gPixelSampleMismatchFrames;
+    unlockPixelSampleResult();
+    printf("TB710FU GopDisplay: sample reports=%llu changed_frames=%llu mismatch_frames=%llu "
+           "cpu_frame=%llu us=%llu %ux%u format=%08x source_stride=%llu source_offset=%llu scanout_stride=%llu\n",
+           (unsigned long long)reports, (unsigned long long)sourceChanged, (unsigned long long)scanoutMismatch,
+           (unsigned long long)sample.frame, (unsigned long long)sample.timeUs, sample.width, sample.height, sample.format,
+           (unsigned long long)sample.sourceStride, (unsigned long long)sample.sourceOffset, (unsigned long long)sample.scanoutStride);
+    if (!reports) return;
+    for (unsigned region = 0; region < kPixelSampleRegionCount; ++region) {
+        const auto &counts = sample.counts[region];
+        printf("TB710FU GopDisplay: sample %s points=%u black_src/dst=%u/%u green_src/dst=%u/%u changed=%u mismatch=%u\n",
+               kPixelSampleRegions[region].name, kPixelSamplesPerRegion, counts.sourceBlack, counts.scanoutBlack,
+               counts.sourceGreen, counts.scanoutGreen, counts.sourceChanged, counts.scanoutMismatch);
+    }
 }
 
 extern "C" bool native_legacy_gpu_offer(void *display, IOMemoryDescriptor *memory, uint64_t stride,

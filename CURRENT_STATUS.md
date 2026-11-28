@@ -1,8 +1,18 @@
 # Current status · 2026-11-29
 
+## 全黑画面定位
+
+- 默认 GOP 的 `46173125163` 实机画面全黑。该轮后段日志记录 607 次 CPU 拷贝和退休，显式 blank swap 为 0。后续 Windows 仍枚举 `COM5`，但打开端口失败，未取得全黑反馈后的实时快照。
+- 设备层构建脚本在固定 UniXNU `NativeLegacyDisplay.cpp` 的 CPU 8 位拷贝前后加入 `tb710fu-gop-sample=1` 诊断。它读同一帧的源与 GOP 缓冲区，在原有写屏障后读取目标，COM5 `disp` 只输出四个区域的黑色、绿色、源变化与目标不匹配计数。GPU 提交参数校验拒绝每次启动最多记录四条具体分支，包含首个失败 IB 的范围与 BO 状态。布局检查 11 项、生成代码 7 项和 GPU 主机检查 135 项通过。
+
 ## GPU 运行期报告存储修复
 
 - `Tb710fuGpuPower.cpp` 曾把 bring-up 函数的栈上报告传给 `tb710fu_gpu_core_start()`。`Tb710fuGpuCore.cpp` 把该地址保存到 `gCore.report`，bring-up 返回后，BO 映射、解映射和提交仍通过它写 `boMapped`、`submitCount` 和 `lastFence`。报告改为静态存储，保留启动时清零和运行时计数。GPU 主机检查 135 项通过，死机和画面异常的实机关联待验收。
+- `e413b3ba14c1ba1b3d545be01bc45a125d31a643` 的原生构建 [46172353529](https://github.com/limingerf/UniXNU-tb710fu/actions/runs/46172353529) 和严格预链接 [46173125163](https://github.com/limingerf/UniXNU-tb710fu/actions/runs/46173125163) 通过。`kernel.macho` 为 `143,147,008` B，SHA-256 `97b35670b3f3a2b74bda3b4cca5451738661f7d3010622f7d8dc1561b5662a60`。artifact `15274078717`，ZIP SHA-256 `7812eadece9fce6ebfeb0c4a97ce1065950e042993002d4baec23098a503e14c`。固定 DarwinBoot `5243c68ec332a227fe3680cd5da6d5a0e127035c` 的生产解析器验证通过。
+- `out/pl16-46173125163-gop-fence-clock-signed/` 已通过 AVB 和 FAT 读回。启动参数与上一默认 GOP 包逐字一致，保留 Data，触摸关闭、侧键开启。`vendor_boot.img` SHA-256 `df673e055f037b96d3785800222733e47151181e53cdd75a779b8a676adf2643`，`vbmeta.img` SHA-256 `aa2bddb3971489d69aff2a7b381fb12702c44a687bc0f6dd110d3007ab00cf1c`。Firehose 报告 `vbmeta_b`、`vendor_boot_b` 写入成功，B 槽 LUN4 主备 GPT 重设成功，复位返回 ACK。
+- 实机自复位连续抓取 COM5 360 秒，期间只见一次内核启动 banner。`+19.5s` 打开 COM5，`+23.3s` 到 PID 1，`+33.4s` 进程快照暂只有 `launchd`，之后同一轮启动的 shared region 调用成功，拉起 `loginwindow`、`WindowServer`。首帧在 `+148.3s` 与 `+178.3s` 的快照之间，仍是 `&BGA`、3200×2000、一平面，stride `12800`、offset `0`。`+358.8s` 送显和退休各 484 次。`late-snapshot.log` 的 COM5 `ps` 和 `disp` 均响应，共 113 个进程，含 `loginwindow` 与 `WindowServer`，未见 Dock、Finder、SystemUIServer，送显和退休各 607 次。未采到 panic 或中途重启，设备仍在 COM5。复现 fence 10 超时（BR=9、BV=10）、`Submit` 被客户端参数校验拒绝（`0xe00002c2`）及 `WindowServer` PM 通知超时。侧键服务启动，当前版本的面板像素、侧键实际动作以及多轮启动稳定性仍待验收。
+
+- 用户确认 `46173125163` 实机面板全黑。当前已验证到 `loginwindow` 和 `WindowServer` 运行且 GOP 递交完成，面板画面未通过实机验收。
 
 ## Fence 等待计时实机对照
 

@@ -150,6 +150,49 @@ bool plausible(const void *pointer, uint32_t bytes)
     return bytes == 0 || pointer != nullptr;
 }
 
+bool takeSubmitRejectLog()
+{
+    static uint32_t logged = 0;
+    uint32_t count = __atomic_load_n(&logged, __ATOMIC_RELAXED);
+    while (count < 4u) {
+        if (__atomic_compare_exchange_n(&logged, &count, count + 1u, false,
+                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void logSubmitRequestReject(const char *reason, const NativeAdrenoAbiSubmit &request)
+{
+    if (takeSubmitRejectLog()) {
+        IOLog("TB710FU GPU: Submit reject reason=%s queue=%llu count=%u reserved=0x%x\n",
+              reason, (unsigned long long)request.queue, request.buffer_count, request.reserved);
+    }
+}
+
+void logSubmitBufferReject(const char *reason, const NativeAdrenoAbiSubmit &request,
+                           uint32_t index, const AGXDeviceUserClient::Bo *bo)
+{
+    if (!takeSubmitRejectLog()) {
+        return;
+    }
+    const NativeAdrenoAbiSubmitBuffer &buffer = request.buffers[index];
+    const AGXDeviceUserClient::Bo empty = {};
+    const AGXDeviceUserClient::Bo &entry = bo ? *bo : empty;
+    // Report GPU addresses only within the 32-bit input aperture width.
+    const bool iovaFits = buffer.iova <= UINT32_MAX;
+    IOLog("TB710FU GPU: Submit reject reason=%s queue=%llu count=%u ib=%u handle=0x%llx "
+          "iova_fits_32=%u iova=0x%x bytes=%llu bo_handle=0x%llx bo_iova=0x%x bo_bytes=%llu "
+          "used=%u mapped=%u imported=%u read_only=%u\n",
+          reason, (unsigned long long)request.queue, request.buffer_count, index,
+          (unsigned long long)buffer.handle, (unsigned)iovaFits,
+          iovaFits ? static_cast<uint32_t>(buffer.iova) : 0u, (unsigned long long)buffer.bytes,
+          (unsigned long long)entry.handle, static_cast<uint32_t>(entry.iova),
+          (unsigned long long)entry.bytes, entry.used, (unsigned)entry.mapped,
+          (unsigned)entry.imported, (unsigned)entry.readOnly);
+}
+
 void copyOut(uint8_t *out, uint32_t outSize, const void *reply, uint32_t bytes)
 {
     if (bytes && out && outSize >= bytes) {
@@ -578,8 +621,12 @@ void AGXDeviceUserClient::maintainImportedBo(const Bo &bo)
 
 IOReturn AGXDeviceUserClient::submit(const NativeAdrenoAbiSubmit &request, uint8_t *out)
 {
-    if (request.reserved || request.buffer_count == 0 ||
-        request.buffer_count > NativeAdrenoAbiMaxBuffers) {
+    if (request.reserved) {
+        logSubmitRequestReject("reserved", request);
+        return kIOReturnBadArgument;
+    }
+    if (request.buffer_count == 0 || request.buffer_count > NativeAdrenoAbiMaxBuffers) {
+        logSubmitRequestReject("buffer-count", request);
         return kIOReturnBadArgument;
     }
     if (!tb710fu_gpu_core_ring_ready()) {
@@ -593,6 +640,7 @@ IOReturn AGXDeviceUserClient::submit(const NativeAdrenoAbiSubmit &request, uint8
         }
     }
     if (!queueFound) {
+        logSubmitRequestReject("queue-not-open", request);
         return kIOReturnBadArgument;
     }
 
@@ -601,11 +649,30 @@ IOReturn AGXDeviceUserClient::submit(const NativeAdrenoAbiSubmit &request, uint8
     for (uint32_t i = 0; i < request.buffer_count; ++i) {
         const NativeAdrenoAbiSubmitBuffer &buffer = request.buffers[i];
         const int slot = slotFor(buffer.handle);
-        if (slot < 0 || !fBo[slot].mapped ||
-            buffer.bytes == 0 || (buffer.bytes & 3ull) != 0 ||
-            buffer.iova < fBo[slot].iova ||
-            (buffer.iova - fBo[slot].iova) > fBo[slot].bytes ||
-            buffer.bytes > fBo[slot].bytes - (buffer.iova - fBo[slot].iova)) {
+        if (slot < 0) {
+            const uint32_t index = static_cast<uint32_t>(buffer.handle & 0xffffu);
+            const Bo *candidate = fBo && index && index <= kMaxBo ? &fBo[index - 1] : nullptr;
+            logSubmitBufferReject("handle-lookup", request, i, candidate);
+            return kIOReturnBadArgument;
+        }
+        if (!fBo[slot].mapped) {
+            logSubmitBufferReject("bo-unmapped", request, i, &fBo[slot]);
+            return kIOReturnBadArgument;
+        }
+        if (buffer.bytes == 0 || (buffer.bytes & 3ull) != 0) {
+            logSubmitBufferReject("ib-size", request, i, &fBo[slot]);
+            return kIOReturnBadArgument;
+        }
+        if (buffer.iova < fBo[slot].iova) {
+            logSubmitBufferReject("ib-before-bo", request, i, &fBo[slot]);
+            return kIOReturnBadArgument;
+        }
+        if ((buffer.iova - fBo[slot].iova) > fBo[slot].bytes) {
+            logSubmitBufferReject("ib-start-outside-bo", request, i, &fBo[slot]);
+            return kIOReturnBadArgument;
+        }
+        if (buffer.bytes > fBo[slot].bytes - (buffer.iova - fBo[slot].iova)) {
+            logSubmitBufferReject("ib-end-outside-bo", request, i, &fBo[slot]);
             return kIOReturnBadArgument;
         }
         iovas[i] = buffer.iova;
@@ -729,6 +796,9 @@ IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector, IOExternalMethod
     (void)target;
     (void)reference;
     if (!arguments) {
+        if (selector == NativeAdrenoMethodSubmit && takeSubmitRejectLog()) {
+            IOLog("TB710FU GPU: Submit reject reason=missing-arguments\n");
+        }
         return kIOReturnBadArgument;
     }
     tb710fu_gpu_stats[TB710FU_GPU_LAST_METHOD] = selector;
@@ -756,7 +826,7 @@ IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector, IOExternalMethod
     if (ret != kIOReturnSuccess && !(method == NativeAdrenoMethodWaitFence && ret == kIOReturnTimeout)) {
         static volatile uint32_t gErrLogs = 0;
         uint32_t n = __atomic_fetch_add(&gErrLogs, 1u, __ATOMIC_RELAXED);
-        if (n < 16u) {
+        if (n < 16u && !(method == NativeAdrenoMethodSubmit && ret == kIOReturnBadArgument)) {
             IOLog("TB710FU GPU: client method=%u err=0x%x in=%u out=%u\n",
                   method, (unsigned)ret, inputSize - payload, outputSize);
         }
@@ -780,6 +850,12 @@ IOReturn AGXDeviceUserClient::run(uint32_t method, const uint8_t *in, uint32_t i
         return kIOReturnUnsupported;
     }
     if (inSize != wantIn || outSize != wantOut || !plausible(in, inSize) || !plausible(out, outSize)) {
+        if (method == NativeAdrenoMethodSubmit && takeSubmitRejectLog()) {
+            IOLog("TB710FU GPU: Submit reject reason=wire-arguments in=%u/%u out=%u/%u "
+                  "in_present=%u out_present=%u\n",
+                  inSize, wantIn, outSize, wantOut, (unsigned)(in != nullptr),
+                  (unsigned)(out != nullptr));
+        }
         return kIOReturnBadArgument;
     }
     if (!fLock) {
