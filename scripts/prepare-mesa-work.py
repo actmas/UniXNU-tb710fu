@@ -112,12 +112,32 @@ def main():
     info = target / '.git/info'
     info.mkdir(parents=True, exist_ok=True)
 
-    # The pin lists directories only. `meson setup` also needs the top-level build
-    # files, which a directories-only sparse checkout would omit, so add the root
-    # files the build reads. This Mesa revision names the option file
-    # meson.options (not meson_options.txt); absent paths in the list are ignored.
-    root_files = ['meson.build', 'meson.options', 'VERSION']
-    lines = ['/' + d for d in sparse] + ['/' + f for f in root_files]
+    # The pin lists directories only. `meson setup` also needs the meson.build file
+    # at every level it descends into, and a directories-only sparse checkout omits
+    # those files. Two rounds of failures came from this:
+    #   meson.build:2526  subdir('src')  -> 'src/meson.build' missing
+    # so the build files are added explicitly next to the pinned directories.
+    # This Mesa revision names the option file meson.options, not meson_options.txt.
+    build_files = [
+        'meson.build', 'meson.options', 'VERSION',
+        'include/meson.build',
+        'bin/meson.build',
+        'src/meson.build',
+    ]
+    # Every intermediate meson.build under a pinned subdirectory needs to be
+    # present to reach it, e.g. src/gallium/meson.build and
+    # src/gallium/auxiliary/meson.build for src/gallium/auxiliary/util .
+    seen = set()
+    for d in sparse:
+        parts = d.split('/')
+        for i in range(1, len(parts)):
+            parent = '/'.join(parts[:i])
+            if parent in seen:
+                continue
+            seen.add(parent)
+            build_files.append(parent + '/meson.build')
+
+    lines = ['/' + d for d in sparse] + ['/' + f for f in dict.fromkeys(build_files)]
     (info / 'sparse-checkout').write_text('\n'.join(lines) + '\n')
 
     def fetch_from(remote):

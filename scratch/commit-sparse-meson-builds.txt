@@ -1,0 +1,27 @@
+ci(gpu-addon): keep the meson.build file at every level the build descends
+
+Run 46200651550 shows the preparation itself now working:
+
+  venv modules mako, yaml, packaging present
+  toolchain ready: .cache/mesa-tools/bin, .cache/mesa-venv
+  mesa patch series applied
+  bison 3.8.2 installed and selected
+
+It then failed inside meson:
+
+  .cache/mesa-work/meson.build:2526:0: ERROR: Nonexistent build file 'src/meson.build'
+
+The pin's sparse_directories lists only directories, so a sparse checkout writes
+the pinned subtrees but not the meson.build files that lead into them. Mesa's root
+meson.build does subdir('src'), and src/meson.build was simply not checked out.
+
+The sparse list now adds, for every pinned path, the meson.build at each level on
+the way to it, plus the root and include/bin ones:
+
+  meson.build, meson.options, VERSION
+  include/meson.build, bin/meson.build, src/meson.build
+  src/gallium/meson.build, src/gallium/auxiliary/meson.build, ...
+
+Verified locally after a forced re-checkout: meson.build, src/meson.build,
+include/meson.build, bin/meson.build, src/gallium/meson.build, src/vulkan/meson.build
+and src/freedreno/meson.build are all present.
