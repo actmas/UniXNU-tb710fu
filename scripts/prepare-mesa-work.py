@@ -30,7 +30,10 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def run(cmd, **kw):
-    return subprocess.run([str(c) for c in cmd], check=True, **kw)
+    # check defaults to True so a failed command stops the preparation; callers
+    # that want to tolerate a non-zero exit pass check=False explicitly.
+    kw.setdefault('check', True)
+    return subprocess.run([str(c) for c in cmd], **kw)
 
 
 def main():

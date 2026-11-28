@@ -1,0 +1,22 @@
+ci(gpu-addon): let run() tolerate a caller-supplied check
+
+Run 46200125968 confirmed the Mesa work: the log reads
+
+  applying 23 recorded Mesa patches in order
+  mesa patch series applied
+
+so the missing patch series is fixed. It then died on my own helper:
+
+  File "scripts/prepare-mesa-work.py", line 254, in prepare_toolchain
+    run(['brew', 'install', 'bison'], check=False)
+  TypeError: subprocess.run() got multiple values for keyword argument 'check'
+
+run() hard-coded check=True and forwarded **kw on top, so any caller passing
+check= collided. It now uses kw.setdefault('check', True): the default still stops
+the preparation on a failed command, and callers that want to tolerate a non-zero
+exit can say so.
+
+Verified: run() with no check -> True, with check=False -> False, and a real
+subprocess call with check=False returns cleanly. The Bison version parser handles
+'bison (GNU Bison) 3.8.2' -> 3 (accept), 'bison (GNU Bison) 2.3' -> 2 (reject) and
+'Bison version 3.0.4' -> 3 (accept).
