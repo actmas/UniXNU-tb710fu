@@ -1,5 +1,13 @@
 # Current status · 2026-11-29
 
+## 46165873876 实机与 Zorn 对照
+
+- `c1e287d3801d4d796d49f86da9a54c2b9e8ff56e` 的 native run [46165066195](https://github.com/limingerf/UniXNU-tb710fu/actions/runs/46165066195) 及严格预链接 [46165873876](https://github.com/limingerf/UniXNU-tb710fu/actions/runs/46165873876) 成功。`kernel.macho` 为 `143,147,008` B，SHA-256 `80a1a8cc0bab08e400452544ddedcfb7bb29157a47b050407b46a65301eeac27`，artifact `15271169319`，ZIP SHA-256 `baaf780cd03b3b9aaa42330d5e1c6487011ecf765855d4199194456a724590d3`。固定 DarwinBoot parser 通过。
+- `out/pl16-46165873876-vctext-startup-fault-signed/device-startup.log` 和 GOP 基线均取得有效 `dyld_v1  arm64e` 头。随后 PID 1 的 shared-region 调用返回成功，系统拉起 `loginwindow` 和 `WindowServer`。用户报告仍需多次重启方能到桌面，早期 external abort 尚未复现出带 PC/LR 的记录。
+- 三个 GOP 启动包复用同一内核与 payload，保留 Data，触摸关闭、侧键开启。默认 GOP 接受 `&BGA`，`3200×2000`、一平面、stride `12800`、base offset `0`，随后出现 fence 9 等待超时。`tu-debug=sysmem,nocb` 对照仍有 fence 10 等待超时，`WindowServer` 因 `Failed to add memoryless rendering target` 收到 `SIGABRT`；两次 `disp` 均为 271 帧。用户在卡住前确认音量键可实际调整音量。卡住后音量操作失效，用户手动回到 EDL。详见 `out/pl16-46165873876-gop-sysmem-nocb-signed/continued-startup.log`。
+- `tu-debug=noubwc` 对照亦有一次已捕获的重启，随后用户确认进桌面。串口快照中有 114 个进程、`WindowServer`、`loginwindow`，采样未记录 `Dock`、`Finder` 或 `SystemUIServer`。送显与退休数各 1151，仍出现 fence 10 等待超时。`&BGA` 与上轮相同，像素需由面板验收。镜像位于 `out/pl16-46165873876-gop-noubwc-signed/`，`vendor_boot.img` SHA-256 `141ddb0610e55359919c884c8f83c60da0d64814b1e5ce41fa037e04f7c4c9c3`，`vbmeta.img` SHA-256 `cca582c702478a210fa205767f013a895ed6601f01bf96d7f04820f434270857`。
+- 本地 Zorn `e1eb4473027e67f22e1df90d84243b4cef701736` 的 iOS 26 v299/v372 使用真实时钟和有界休眠等待 fence，v374 持有 IOSurface 源直到读完，v568 按 CP 时间戳回收已完成作业。TB710FU 采用了真实经过时间及长等待睡眠，短等待用 `IODelay`，保持零超时时一次采样。GPU 主机套件 135 项通过，实际函数的宿主测试覆盖零超时、预算、让出 CPU、完成及无效时间戳。Zorn 的 SQE 和 ZAP 固件哈希与本板不同，不能用该参考的实机成绩替代本板验收。
+
 ## B 槽复现 external abort
 
 - 对已刷入的 `cc6688d` / 严格预链接 `46160366234` 做了一次 EDL 复位，未重新写分区。`vc-text=1 tb710fu-touch=0 tb710fu-keys=1`。屏幕照片及 COM5 捕获一致：侧键服务启动并执行 PID 1 `launchd`，出现 `ASP: AMFI pointer initialized`，随后 panicked。串口重复字符去重后为 `panic(cpu 3 caller 0xfffffff00c31ff54): Unhandled implementation specific error: esr 0x96000010 far 0xfffffffae26af000`。ESR 解码为当前异常级的同步外部数据中止，WnR=0。`caller` 是 panic 调用位置，当前输出没有故障指令的 PC。USB 仍能枚举 COM5，但该轮 CDC `edl` 无可见回应，其后 Windows 已再次确认 Qualcomm 9008 `COM3`。

@@ -31,6 +31,7 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOKitKeys.h>
+#include <kern/clock.h>
 #include <libkern/libkern.h>
 #include <string.h>
 
@@ -1685,12 +1686,12 @@ int tb710fu_gpu_core_wait_fence(uint64_t fence, uint64_t timeoutNs, uint32_t *ob
     if (!fence) {
         return 0;
     }
-    uint64_t tries = timeoutNs / 100000ull;
-    if (tries == 0) {
-        tries = 1;   /* ABI: timeout 0 polls once */
-    }
+    /* Budget waits by elapsed time, as in Zorn's direct-ring fence path.
+     * Keep one immediate sample for timeout 0 and yield the CPU for longer
+     * waits. The callers run in thread context and can sleep here. */
+    const uint64_t start = mach_absolute_time();
     uint32_t lastValue = 0;
-    for (uint64_t i = 0; i < tries; ++i) {
+    for (;;) {
         uint32_t value = 0;
         cpuInvalidate(gCore.fence.cpu, 64);
         memcpy(&value, gCore.fence.cpu + 4, sizeof(value));
@@ -1704,7 +1705,18 @@ int tb710fu_gpu_core_wait_fence(uint64_t fence, uint64_t timeoutNs, uint32_t *ob
         if (value > gCore.ringSeq) {
             return -1;
         }
-        tb710fu_gpu_delay_us(100);
+        uint64_t elapsedNs = 0;
+        absolutetime_to_nanoseconds(mach_absolute_time() - start, &elapsedNs);
+        if (elapsedNs >= timeoutNs) {
+            break;
+        }
+        const uint64_t remainingNs = timeoutNs - elapsedNs;
+        if (remainingNs >= 1000000u) {
+            IOSleep(1);
+        } else {
+            const uint64_t waitNs = remainingNs < 100000u ? remainingNs : 100000u;
+            IODelay(static_cast<unsigned>((waitNs + 999u) / 1000u));
+        }
     }
     if (timeoutNs >= 10000000ull) {
         static volatile uint32_t gTimeoutLogged = 0;
