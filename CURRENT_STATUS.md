@@ -1,5 +1,13 @@
 # Current status · 2026-11-29
 
+## WindowServer 临时渲染目标创建失败（实机）
+
+- `a3bcd8d4e571a5015fee4c2bc8e555a35b169c94` 的原生构建 [46186065683](https://github.com/limingerf/UniXNU-tb710fu/actions/runs/46186065683) 和严格预链接 [46186663109](https://github.com/limingerf/UniXNU-tb710fu/actions/runs/46186663109) 成功。`kernel.macho` 143,163,392 字节，SHA-256 `d7ce8ab70475490729b195833b3c9b8d556a0e2baa7689fbf74075f2f0bcdfd1`。artifact `15279738319`，ZIP SHA-256 `a86a56f5f84c6cf9fa417e72d2726d69595b3b06087dae2433440ac703d0f406`，固定 DarwinBoot 生产解析器通过。
+- `out/pl16-46186663109-gop-frame-swaptest-signed/` 相比默认抓帧包增加 `swaptest=1`，触摸关闭、侧键开启，保留 Data。AVB、FAT 读回及 B 槽两分区写入、槽位重设和复位通过。`vendor_boot.img` SHA-256 `cf2cbbfe3b4b9b4c54f3e1e3873e455d9cf57c642471a9717cf8793172122ee5`，`vbmeta.img` SHA-256 `4ec52ff04225a39e3e0fbd1c2ec41fd9e566fc67d73b465511f428a9e464ec0f`。
+- `device-startup.log:2052` 记录到 PID 161 的 `WindowServer` 向自身发送 `SIGABRT`。用该次 dyld UUID `8B1E17C6-72D6-3017-91A4-916022E3612E` 和 slide `0x17c44000` 符号化，退出线程经过 `SkyLight!MetalContext::StartComposite`、`__assert_rtn` 和 `abort`。断言 `MetalContext.mm:983`（`AddMemorylessTarget`）检查 `state->_target[1]`，含义是第二个渲染目标创建失败。此定位来自 `wsabort-symbols.txt`、`wsabort-start-composite.txt` 和 `wsabort-assertion-text.txt`，本轮未收到四种色块结果，不能据此评定色块测试成败或断定颜色异常的全部原因。
+- 后续进程另有 `SIGSEGV`。本轮后段显示计数停在 47，BR/BV 为 81、已提交到 83。超时累计 16 到 1024 的取样中，硬件 WPTR 与软件 WPTR 均为 `0x1f2e`，BR/BV RPTR 分别停在 `0x1e8f` 和 `0x1e87`，BR IB1 剩余 `0x2ac`。这段有别于启动阶段 IB 数值持续变化的短等待。未据此将后续队列停滞归为首次断言的原因。
+- 无人值守采集结束后，主机于 2026-11-29 04:39（上海时间）通过已打开的 COM5 请求 EDL，约 1.2 秒后 Windows 确认 `USB\VID_05C6&PID_9008` 在 COM3，随后独立复核通过。记录在 `edl-return.log`。主机脚本 `scripts/return-tb710fu-to-edl.ps1` 也支持已在 EDL 时直接返回验证结果。
+
 ## 软件合成可行性与 GPU 停帧定位
 
 - 固定 UniXNU `0c1bac3d51a3009dca1708b15a5198f4b43d057a` 的 `sheng-mataht` 在 macOS 26.5 `25F71` 用同版本 SkyLight 和 QuartzCore 代码补丁实现了 CPU 合成桌面。`sheng` 的 macOS 27.3 `26C5035r` 对照在插件加载失败、缺少可用 Metal 设备后退出 `WindowServer`。TB710FU 的 pre-Metal 构建也有同一句断言。因此尚无把本板 `26C5035r` 直接切到软件合成的既有参数。`offline-legacy-cpu-present=1` 仍是 CPU 写屏和退休。
