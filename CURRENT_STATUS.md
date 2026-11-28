@@ -1,11 +1,22 @@
 # Current status · 2026-11-29
 
+## GPU 运行期报告存储修复
+
+- `Tb710fuGpuPower.cpp` 曾把 bring-up 函数的栈上报告传给 `tb710fu_gpu_core_start()`。`Tb710fuGpuCore.cpp` 把该地址保存到 `gCore.report`，bring-up 返回后，BO 映射、解映射和提交仍通过它写 `boMapped`、`submitCount` 和 `lastFence`。报告改为静态存储，保留启动时清零和运行时计数。GPU 主机检查 135 项通过，死机和画面异常的实机关联待验收。
+
+## Fence 等待计时实机对照
+
+- `87decc87060ef64d9adafa765f3cfe3544728b8b` 的原生构建 [46170085318](https://github.com/limingerf/UniXNU-tb710fu/actions/runs/46170085318) 与严格预链接 [46170721483](https://github.com/limingerf/UniXNU-tb710fu/actions/runs/46170721483) 成功。`kernel.macho` 为 `143,147,008` B，SHA-256 `01e6547ce135d4bf7a84409c2b17ddc093f7a4f5c712d99b5945dbe835524432`。artifact `15273528463`，ZIP SHA-256 `59384291b6f97b0d4d3849ff80b76c23bfafcb27bae451df563573bdad90aaa0`，DarwinBoot parser 通过。
+- 同默认 GOP 包的启动参数逐字一致。AVB 和 FAT 读回通过，Firehose 确认写入 `vbmeta_b`、`vendor_boot_b`，重设 B 槽并复位。镜像目录 `out/pl16-46170721483-gop-fence-clock-signed/`，`vendor_boot.img` SHA-256 `d202895e9f0d83356b3d1d3759087a753a8d43e2c34f45cf42bbaf4b0c860b29`，`vbmeta.img` SHA-256 `5e05ed8b1742d3feabb4bb2a18bbd08e3a7d63c3c7d242fdb09569027f8ee0ff`。
+- 这次从复位后第一轮启动即完成 dyld 映射，启动 `loginwindow`、`WindowServer`，仍为 `&BGA`、stride `12800`、offset `0`，约 85 秒达到 206 次传输及退休。155 秒观察期后 `desktop-snapshot/disp.log` 已达 1182 次传输及退休，零拒帧，仍为 CPU 拷贝。进程快照含 117 个进程及 `loginwindow`、`WindowServer`，未见 `Dock`、`Finder` 或 `SystemUIServer`。记录到 fence 10/13 等待超时，至少一次 BV 达到 10 时 BR 仍为 9。当前改动只修正 fence 等待预算和 CPU 忙等，尚未移植 Zorn v374 的生产者 fence 与 IOSurface 源保护。重启稳定性和最新包的像素仍待验收。
+- 用户确认这轮画面没有好转，随后设备卡死，用户手动重启进入 EDL。Windows 确认 Qualcomm 9008 `COM3`，复查时 `COM5` 已失效，未取得这次卡死瞬间的串口输出。1182 次传输是卡死前的快照。
+
 ## 46165873876 实机与 Zorn 对照
 
 - `c1e287d3801d4d796d49f86da9a54c2b9e8ff56e` 的 native run [46165066195](https://github.com/limingerf/UniXNU-tb710fu/actions/runs/46165066195) 及严格预链接 [46165873876](https://github.com/limingerf/UniXNU-tb710fu/actions/runs/46165873876) 成功。`kernel.macho` 为 `143,147,008` B，SHA-256 `80a1a8cc0bab08e400452544ddedcfb7bb29157a47b050407b46a65301eeac27`，artifact `15271169319`，ZIP SHA-256 `baaf780cd03b3b9aaa42330d5e1c6487011ecf765855d4199194456a724590d3`。固定 DarwinBoot parser 通过。
 - `out/pl16-46165873876-vctext-startup-fault-signed/device-startup.log` 和 GOP 基线均取得有效 `dyld_v1  arm64e` 头。随后 PID 1 的 shared-region 调用返回成功，系统拉起 `loginwindow` 和 `WindowServer`。用户报告仍需多次重启方能到桌面，早期 external abort 尚未复现出带 PC/LR 的记录。
 - 三个 GOP 启动包复用同一内核与 payload，保留 Data，触摸关闭、侧键开启。默认 GOP 接受 `&BGA`，`3200×2000`、一平面、stride `12800`、base offset `0`，随后出现 fence 9 等待超时。`tu-debug=sysmem,nocb` 对照仍有 fence 10 等待超时，`WindowServer` 因 `Failed to add memoryless rendering target` 收到 `SIGABRT`；两次 `disp` 均为 271 帧。用户在卡住前确认音量键可实际调整音量。卡住后音量操作失效，用户手动回到 EDL。详见 `out/pl16-46165873876-gop-sysmem-nocb-signed/continued-startup.log`。
-- `tu-debug=noubwc` 对照亦有一次已捕获的重启，随后用户确认进桌面。串口快照中有 114 个进程、`WindowServer`、`loginwindow`，采样未记录 `Dock`、`Finder` 或 `SystemUIServer`。送显与退休数各 1151，仍出现 fence 10 等待超时。`&BGA` 与上轮相同，像素需由面板验收。镜像位于 `out/pl16-46165873876-gop-noubwc-signed/`，`vendor_boot.img` SHA-256 `141ddb0610e55359919c884c8f83c60da0d64814b1e5ce41fa037e04f7c4c9c3`，`vbmeta.img` SHA-256 `cca582c702478a210fa205767f013a895ed6601f01bf96d7f04820f434270857`。
+- `tu-debug=noubwc` 对照亦有一次已捕获的重启，随后用户确认进桌面。串口快照中有 114 个进程、`WindowServer`、`loginwindow`，采样未记录 `Dock`、`Finder` 或 `SystemUIServer`。送显与退休数各 1151，仍出现 fence 10 等待超时。`&BGA` 与上轮相同。用户观察到进画面时白闪并短暂可见窗口控件，随后黑底、灰白密码框，时间区域刷新时跳杂色并最终转黑，说明关闭 UBWC 未解决像素异常。镜像位于 `out/pl16-46165873876-gop-noubwc-signed/`，`vendor_boot.img` SHA-256 `141ddb0610e55359919c884c8f83c60da0d64814b1e5ce41fa037e04f7c4c9c3`，`vbmeta.img` SHA-256 `cca582c702478a210fa205767f013a895ed6601f01bf96d7f04820f434270857`。
 - 本地 Zorn `e1eb4473027e67f22e1df90d84243b4cef701736` 的 iOS 26 v299/v372 使用真实时钟和有界休眠等待 fence，v374 持有 IOSurface 源直到读完，v568 按 CP 时间戳回收已完成作业。TB710FU 采用了真实经过时间及长等待睡眠，短等待用 `IODelay`，保持零超时时一次采样。GPU 主机套件 135 项通过，实际函数的宿主测试覆盖零超时、预算、让出 CPU、完成及无效时间戳。Zorn 的 SQE 和 ZAP 固件哈希与本板不同，不能用该参考的实机成绩替代本板验收。
 
 ## B 槽复现 external abort

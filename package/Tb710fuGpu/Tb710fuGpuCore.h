@@ -67,7 +67,8 @@ struct Tb710fuGpuCoreDeviceInfo {
 };
 
 /* Runs stages 7..8 as far as `level` allows (7 = cold start, 8/9 = GX + ring).
- * Fills the report even on failure. 0 on success, a negative step otherwise. */
+ * Keeps updating the report during operation, so it must have static storage.
+ * Returns 0 on success or a negative step on failure. */
 int tb710fu_gpu_core_start(const Tb710fuGpuCoreWindows *windows, uint32_t level,
                            Tb710fuGpuCoreReport *report);
 

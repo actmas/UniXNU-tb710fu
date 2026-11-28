@@ -830,7 +830,8 @@ extern "C" void tb710fu_gpu_bring_up(void)
     }
 
     Tb710fuGpuCoreWindows windows = {&gGpu, &gGmu, &gRscc, &gPdc, &gSmmu, &gCxMisc};
-    Tb710fuGpuCoreReport report = {};
+    // The core updates this report after bring-up, including from BO and submit calls.
+    static Tb710fuGpuCoreReport report = {};
     const int coreStatus = tb710fu_gpu_core_start(&windows, level, &report);
     tb710fu_gpu_stats[TB710FU_GPU_GMU_BOOT] = report.gmuBoot;
     tb710fu_gpu_stats[TB710FU_GPU_HFI_SEQ] = report.hfiSeq;
