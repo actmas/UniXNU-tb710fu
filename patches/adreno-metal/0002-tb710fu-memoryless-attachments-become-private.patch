@@ -1,0 +1,70 @@
+TB710FU macOS 27.3: give memoryless render targets a private backing store
+
+WindowServer always creates its second composite target as a memoryless
+attachment and then asserts when creation returns nil:
+
+  MetalContext.mm:983  AddMemorylessTarget
+  state->_target[1] && "Failed to add memoryless rendering target."
+
+Hardware evidence (run 46186663109, pl16-...-gop-frame-swaptest-signed):
+- wsabort-finding.txt: the assertion fires from
+  SkyLight MetalContext::StartComposite +0x4c4, pid 161.
+- The descriptor is texture2DDescriptorWithPixelFormat:115 (RGBA16Float),
+  width/height taken from the existing target, mipmapped=false,
+  setStorageMode:3 and setUsage:5.
+- device-startup.log: two BoMap calls return 0xe00002c2
+  (kIOReturnBadArgument) before the abort. 0xe00002c2 is what the kernel
+  client returns for a BO that cannot be placed in the aperture, which is
+  the expected outcome for a mapping that has no backing store at all.
+
+The 16 KiB AdrenoMetal frontend only downgraded memoryless to private inside
+  if (singleSample() && out->samples > 1)
+so a memoryless attachment with sampleCount 1 passed through unchanged and the
+backend refused it. WindowServer's composite target is exactly that case.
+
+The downgrade now runs for every memoryless descriptor, independent of sample
+count. A single-sample attachment with a private backing store renders the same
+way and can still be copied to a resolve target after the pass, so this keeps
+the assertion out of play without changing what the pass draws.
+
+Verified: the frontend keeps its existing singleSample() MSAA collapse; only the
+storage-mode rewrite moved out of that branch, plus a one-shot stderr note so the
+downgrade is visible in the log without flooding it.
+diff --git a/drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm b/drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm
+index c955d67..2fa9891 100644
+--- a/drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm
++++ b/drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm
+@@ -1327,17 +1327,29 @@ static bool singleSample() {
+ static uint64_t packedSwizzle(MTLTextureSwizzleChannels s) {
+  return (1ull<<32)|(uint64_t)s.red|((uint64_t)s.green<<8)|((uint64_t)s.blue<<16)|((uint64_t)s.alpha<<24);
+ }
++// One-shot note so the downgrade is visible in the log without flooding it.
++static std::atomic<bool> gMemorylessTold{false};
+ static bool textureDescriptor(MTLTextureDescriptor *d,NmbTextureDescriptor *out) {
+- if(!d)return false;
+- *out={(uint64_t)d.textureType,(uint64_t)d.pixelFormat,d.width,d.height,d.depth,d.mipmapLevelCount,d.sampleCount,d.arrayLength,(uint64_t)d.usage,(uint64_t)d.resourceOptions,
++ if(!d)return false; *out={(uint64_t)d.textureType,(uint64_t)d.pixelFormat,d.width,d.height,d.depth,d.mipmapLevelCount,d.sampleCount,d.arrayLength,(uint64_t)d.usage,(uint64_t)d.resourceOptions,
+        textureRotation(d),textureFlag(d,"framebufferOnly"),textureFlag(d,"isDrawable"),packedSwizzle(d.swizzle)};
+  if(singleSample() && out->samples>1) {
+   out->samples=1;
+   if(out->type==MTLTextureType2DMultisample)out->type=MTLTextureType2D;
+   if(out->type==MTLTextureType2DMultisampleArray)out->type=MTLTextureType2DArray;
+   // A preserved attachment may be copied to its resolve target after the pass.
+-  if((out->options&MTLResourceStorageModeMask)==MTLResourceStorageModeMemoryless)
+-   out->options=(out->options&~MTLResourceStorageModeMask)|MTLResourceStorageModePrivate;
++ }
++ // Memoryless attachments live only in tile memory and have no backing store to
++ // map, so the backend refuses them and newTextureWithDescriptor: returns nil.
++ // WindowServer always asks for one when it adds its second composite target and
++ // then aborts on MetalContext::AddMemorylessTarget when that nil comes back.
++ // Any sample count reaching here is a single-sample pass anyway, so giving the
++ // attachment a private backing store is correct and keeps the assert out of play.
++ if((out->options&MTLResourceStorageModeMask)==MTLResourceStorageModeMemoryless) {
++  out->options=(out->options&~MTLResourceStorageModeMask)|MTLResourceStorageModePrivate;
++  if(!gMemorylessTold.exchange(true)) {
++   const char *note="native-metal: memoryless textures are made private (no tile-only store)\n";
++   (void)!write(2,note,strlen(note));
++  }
+  }
+  if(isPvrtc(out->format)) {
+   static std::atomic<bool> told;
