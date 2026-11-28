@@ -1,4 +1,20 @@
-# Current status · 2026-11-28
+# Current status · 2026-11-29
+
+## B 槽复现 external abort
+
+- 对已刷入的 `cc6688d` / 严格预链接 `46160366234` 做了一次 EDL 复位，未重新写分区。`vc-text=1 tb710fu-touch=0 tb710fu-keys=1`。屏幕照片及 COM5 捕获一致：侧键服务启动并执行 PID 1 `launchd`，出现 `ASP: AMFI pointer initialized`，随后 panicked。串口重复字符去重后为 `panic(cpu 3 caller 0xfffffff00c31ff54): Unhandled implementation specific error: esr 0x96000010 far 0xfffffffae26af000`。ESR 解码为当前异常级的同步外部数据中止，WnR=0。`caller` 是 panic 调用位置，当前输出没有故障指令的 PC。USB 仍能枚举 COM5，但该轮 CDC `edl` 无可见回应，其后 Windows 已再次确认 Qualcomm 9008 `COM3`。
+- 0053 的旧探针在 `munmap` 返回后尝试采样，`HEAD: none` 无法用于判断缓存头内容。0054 将匹配的 32 字节采样放在 `munmap` 调用前并限制为一次，报告尚未采样、读取中、成功或 `copyin` 错误；development panic 增加异常现场 PC 和 LR。两处补丁已在记录的 XNU 输入上回放验证，实机故障指令和根因仍待确认。
+
+## HID PAC 修复与 B 槽实机验证
+
+- `cc6688d067a38a349c7a3315a82f06dc1e234fad` 依照 `package/Tb710fuEthernet.cpp` 的签名约定修复 `IOHIDDevice` 的 vtable 覆写。旧内核 slot 284 的机器码连续执行 `PACIZA` 和 slot 地址相关的 `PACIA`。新内核的 slot 7 和 slot 284 都在后一次签名前执行 `XPACI`，并由 slot 7 返回注册后的运行时元类。报告提交显式使用 IA/0 重签，与 Clang 的 `ptrauth_auth_function` 宏原有语义相同。输入主机检查通过 353 项。
+- 原生构建 [46159369325](https://github.com/limingerf/UniXNU-tb710fu/actions/runs/46159369325) 与严格预链接 [46160366234](https://github.com/limingerf/UniXNU-tb710fu/actions/runs/46160366234) 均成功。预链接核为 `143,147,008` B，SHA-256 `86dbea9404470904bf10b77de4eacd148d41c6d392a1e009d3d3739c411fb590`，artifact `15269630206`，ZIP SHA-256 `8c9bce71d0a812e9782248b0d4f05ac6b629d47741453714889d00e42beea8a1`。固定版本 DarwinBoot 生产解析器验证通过。预链接记录的 `hardware_boot_verified=false` 与 `runtime_qualified=false` 是构建阶段字段。
+- 同一旧内核 `46145738121` 的 `vc-text=1 tb710fu-keys=0` 对照包已刷入 B 槽。两次 COM5 捕获均到 `exec: pid 1 launchd`，未见 `dyld cache mapped`。`ps` 返回 `launchd thr=1 fp=186816`，进程表仅 PID 1。对照同时切换了屏上文字与桌面显示接管参数，因此无法独立归因到侧键开关。
+- 修复版签名镜像位于 `out/pl16-46160366234-vctext-pac-fix-signed/`，采用 `vc-text=1 tb710fu-touch=0 tb710fu-keys=1`，保留 Data。`vendor_boot.img` SHA-256 `1a03a3358304683b4051492dafe480b599b6dc5d077047c53045ed5398ed5675`，`vbmeta.img` SHA-256 `fa76a7d4152ecc1b20db5f7cd694bb19b4b697b26f9896a4ea11ef0aac6a967e`。COM5 发送 `edl` 后确认 COM3 为 Qualcomm 9008。Firehose 确认写入 `vbmeta_b`、`vendor_boot_b`、重设 LUN4 主备 GPT 的 B 槽属性及复位，未传 `BootPath`。相关文件为 `flash.log`、`package-readback.json`、`signing-report.json` 和 `cdc-to-edl.log`。
+- 修复版 `serial-20261128-234009.log` 记录到 `postModLoad=0`、`TB710FU Keys started`、`keys: poll thread running`、`VM Swap Subsystem is ON`、`exec: pid 1 launchd`、`ASP: AMFI pointer initialized`。该轮未见 `dyld cache mapped`，约 86 秒失去 COM5 读连接，之后 COM5 再枚举但第二次采集无文本。侧键物理事件、触摸、桌面、显示像素及重启稳定性仍待实机验收。
+- 刷后尝试让设备再次由 CDC 返回 EDL 时，Windows 能枚举 `COM5`，但串口打开持续失败。Windows PnP 拒绝重启该 USB 设备，未观察到第二次 `9008` 枚举。见修复版镜像目录的 `cdc-return-to-edl.log`。
+
+## 本轮修复前的构建与设备记录
 
 ## 当前代码与设备状态
 

@@ -1,0 +1,154 @@
+TB710FU: record the shared-cache header before unmap and name the faulting PC
+
+Source: XNU ac9718fb1af618d5ce8678d0dc6e8a58f252216f with the pinned
+macOS 26C5035r profile, including platform-error-name-address.patch, and
+TB710FU device patches through 0053. The syscall input is the 46116666719
+build source (Git blob 1fb7821a) with 0053 replayed.
+
+Reason: 0053 called copyin after munmap deallocated the mapping. Capture
+a single matched PID 1 mapping at syscall entry, and publish its result.
+The external abort observed on run 46160366234 reports ESR and FAR only.
+Include the saved PC and LR in development panics to locate the access.
+
+Verification: local patch replay and byte-for-byte comparison of both
+modified files. Native arm64e and device results are still pending.
+
+diff --git a/bsd/dev/arm/systemcalls.c b/bsd/dev/arm/systemcalls.c
+index c9d940a..cfa5242 100644
+--- a/bsd/dev/arm/systemcalls.c
++++ b/bsd/dev/arm/systemcalls.c
+@@ -18,6 +18,7 @@
+ 
+ #include <sys/kernel.h>
+ #include <sys/kern_debug.h>
++#include <sys/mman.h>
+ #include <sys/vm.h>
+ #include <sys/proc_internal.h>
+ #include <sys/syscall.h>
+@@ -110,14 +111,33 @@ char tb710fu_pid1_last_open[96] = { 0 };
+  */
+ volatile uint64_t tb710fu_dyld_probe[64] = { 0 };
+ volatile uint32_t tb710fu_dyld_probe_idx = 0;
+-/*
+- * First 32 bytes of the most recent successful mmap, captured while the mapping
+- * is still live (the matching munmap follows immediately). Compared against the
+- * file header read with cat: a difference would prove the 4K-page mapping does
+- * not expose the bytes the 16K-page cache layout describes.
+- */
++/* First sampled header from a PID 1 file mapping before its matching munmap.
++ * Status is zero before sampling, -2 while reading, -1 on success, or errno. */
+ volatile uint8_t tb710fu_dyld_probe_head[32] = { 0 };
+-volatile uint32_t tb710fu_dyld_probe_head_ok = 0;
++volatile int32_t tb710fu_dyld_probe_head_status = 0;
++#if DEVELOPMENT || DEBUG
++static user_addr_t tb710fu_dyld_probe_mapping;
++
++static void
++tb710fu_dyld_probe_sample(user_addr_t addr)
++{
++	uint8_t head[32];
++	int32_t expected = 0;
++
++	if (!addr || addr != __atomic_load_n(&tb710fu_dyld_probe_mapping, __ATOMIC_RELAXED) ||
++	    !__atomic_compare_exchange_n(&tb710fu_dyld_probe_head_status, &expected, -2,
++	    false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
++		return;
++	}
++	int error = copyin(addr, head, sizeof(head));
++	if (!error) {
++		for (size_t i = 0; i < sizeof(head); ++i) {
++			tb710fu_dyld_probe_head[i] = head[i];
++		}
++	}
++	__atomic_store_n(&tb710fu_dyld_probe_head_status, error ? error : -1, __ATOMIC_RELEASE);
++}
++#endif
+ 
+ /*
+  * noinline so the function leaves a symbol in the image. That makes its
+@@ -294,6 +314,9 @@ unix_syscall(
+ #if DEVELOPMENT || DEBUG
+ 	if (pid == 1) {
+ 		tb710fu_pid1_sc_enter(code, (uint64_t)uthread->uu_arg[0], (uint64_t)uthread->uu_arg[1]);
++		if (code == SYS_munmap && uthread->uu_arg[1] == 0x4000) {
++			tb710fu_dyld_probe_sample((user_addr_t)uthread->uu_arg[0]);
++		}
+ 	}
+ #endif
+ 	error = (*(callp->sy_call))(proc, &uthread->uu_arg[0], &(uthread->uu_rval[0]));
+@@ -311,42 +334,34 @@ unix_syscall(
+ 			    (uint64_t)uthread->uu_arg[2],
+ 			    ((uint64_t)(uint32_t)uthread->uu_rval[0] | ((uint64_t)(uint32_t)uthread->uu_rval[1] << 32)));
+ 			break;
+-		case 197: /* mmap(addr, len, prot, flags, fd, off) */
++		case SYS_mmap: {
++			uint64_t address = (uint64_t)(uint32_t)uthread->uu_rval[0] |
++			    ((uint64_t)(uint32_t)uthread->uu_rval[1] << 32);
++			if (!error && uthread->uu_arg[1] >= sizeof(tb710fu_dyld_probe_head) &&
++			    (int)uthread->uu_arg[2] == (PROT_READ | PROT_EXEC) &&
++			    (int)uthread->uu_arg[3] == (MAP_PRIVATE | MAP_UNIX03) &&
++			    (int)uthread->uu_arg[4] >= 0) {
++				__atomic_store_n(&tb710fu_dyld_probe_mapping, (user_addr_t)address,
++				    __ATOMIC_RELAXED);
++			}
+ 			tb710fu_dyld_probe_put("MMAP",
+ 			    ((uint64_t)uthread->uu_arg[2] << 32) |
+ 			    ((uint64_t)uthread->uu_arg[3] & 0xffffffffu),
+ 			    (uint64_t)uthread->uu_arg[4],
+-			    ((uint64_t)(uint32_t)uthread->uu_rval[0] | ((uint64_t)(uint32_t)uthread->uu_rval[1] << 32)));
++			    address);
+ 			break;
++		}
+ 		case 92: /* fcntl(fd, cmd, arg) */
+ 			tb710fu_dyld_probe_put("FNCT",
+ 			    (uint64_t)uthread->uu_arg[0],
+ 			    (uint64_t)uthread->uu_arg[1],
+ 			    ((uint64_t)(uint32_t)uthread->uu_rval[0] | ((uint64_t)(uint32_t)uthread->uu_rval[1] << 32)));
+ 			break;
+-		case 73: /* munmap(addr, len) */
++		case SYS_munmap:
+ 			tb710fu_dyld_probe_put("MUNM",
+ 			    (uint64_t)uthread->uu_arg[0],
+ 			    (uint64_t)uthread->uu_arg[1],
+ 			    (uint64_t)0);
+-			{
+-				uint64_t ua = (uint64_t)uthread->uu_arg[0];
+-				uint8_t head[32];
+-
+-				/* Read the mapping before it goes away. Sampling here
+-				 * rather than in the mmap arm means the page has
+-				 * usually been touched already, so copyin is unlikely
+-				 * to fault inside the syscall-exit path. */
+-				if (ua && copyin((user_addr_t)ua, head,
+-				    sizeof(head)) == 0) {
+-					for (uint32_t k = 0; k < sizeof(head); ++k) {
+-						tb710fu_dyld_probe_head[k] = head[k];
+-					}
+-					tb710fu_dyld_probe_head_ok = 1;
+-				} else {
+-					tb710fu_dyld_probe_head_ok = 0;
+-				}
+-			}
+ 			break;
+ 		default:
+ 			break;
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index 31c4cc5..5aa198d 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -551,9 +551,14 @@ __dead2 __unused
+ static void
+ arm64_implementation_specific_error(arm_saved_state_t *state, uint64_t esr, vm_offset_t far)
+ {
++#if DEVELOPMENT || DEBUG
++	panic_plain("Unhandled implementation specific error: esr 0x%llx far 0x%llx pc 0x%llx lr 0x%llx\n",
++	    (unsigned long long)esr, (unsigned long long)far,
++	    (unsigned long long)get_saved_state_pc(state), (unsigned long long)get_saved_state_lr(state));
++#else
+ #pragma unused (state)
+-	/* The syndrome and the address name the access the system refused (an external abort: memory another owner keeps). */
+ 	panic_plain("Unhandled implementation specific error: esr 0x%llx far 0x%llx\n", (unsigned long long)esr, (unsigned long long)far);
++#endif
+ }
+ 
+ #if CONFIG_KERNEL_INTEGRITY

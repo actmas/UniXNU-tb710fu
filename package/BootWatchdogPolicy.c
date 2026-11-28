@@ -231,7 +231,7 @@ extern volatile uint32_t tb710fu_pid1_sc_ring[16] __attribute__((weak_import));
 extern volatile uint64_t tb710fu_dyld_probe[64] __attribute__((weak_import));
 extern volatile uint32_t tb710fu_dyld_probe_idx __attribute__((weak_import));
 extern volatile uint8_t tb710fu_dyld_probe_head[32] __attribute__((weak_import));
-extern volatile uint32_t tb710fu_dyld_probe_head_ok __attribute__((weak_import));
+extern volatile int32_t tb710fu_dyld_probe_head_status __attribute__((weak_import));
 extern volatile uint32_t tb710fu_pid1_sc_idx __attribute__((weak_import));
 
 void
@@ -281,10 +281,10 @@ tb710fu_dump_procs(void)
                    (unsigned long long)tb710fu_dyld_probe[(s + 2u) & 63u],
                    (unsigned long long)tb710fu_dyld_probe[(s + 3u) & 63u]);
         }
-        if (&tb710fu_dyld_probe_head_ok && tb710fu_dyld_probe_head_ok) {
-            /* First 32 bytes of the most recent mmap. Compare with the file
-             * header read via cat: 'dyld_v1  arm64e' should appear at offset
-             * 0, mappingOffset at 0x10 and mappingCount at 0x14. */
+        int32_t head_status = &tb710fu_dyld_probe_head_status ?
+            __atomic_load_n(&tb710fu_dyld_probe_head_status, __ATOMIC_ACQUIRE) : 0;
+        if (head_status == -1) {
+            /* First 32 bytes copied from a matching mapping before munmap. */
             printf("TB710FU DYLDPROBE HEAD:");
             for (uint32_t k = 0; k < 32u; ++k) {
                 printf(" %02x", (unsigned)tb710fu_dyld_probe_head[k]);
@@ -299,8 +299,10 @@ tb710fu_dump_procs(void)
                    (char)tb710fu_dyld_probe_head[5],
                    (char)tb710fu_dyld_probe_head[6],
                    (char)tb710fu_dyld_probe_head[7]);
+        } else if (head_status > 0) {
+            printf("TB710FU DYLDPROBE HEAD: copyin errno=%d\n", (int)head_status);
         } else {
-            printf("TB710FU DYLDPROBE HEAD: none\n");
+            printf("TB710FU DYLDPROBE HEAD: %s\n", head_status == -2 ? "reading" : "none");
         }
         printf("TB710FU DYLDPROBE: end\n");
     }
