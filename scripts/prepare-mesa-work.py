@@ -68,17 +68,41 @@ def main():
             return None
         return out.stdout.strip()
 
-    if not args.force:
-        have = head_commit()
-        if have == commit:
-            # The commit is right, but the builders need the recorded patch series
-            # applied too, so fall through and let apply_recorded_patches() decide
-            # whether there is anything left to do.
-            print(f'mesa-work already at {commit[:12]}')
-            apply_recorded_patches(args.framework, target, pins)
-            prepare_toolchain(args.framework)
-            return 0
+    # A correct HEAD does not mean the tree is usable: the builders also need the
+    # recorded patch series applied, and the toolchain, translator and submodules
+    # prepared. An earlier version duplicated the tail here and silently skipped
+    # prepare_submodules(); instead the checkout step is skipped when the tree is
+    # already right, and the shared tail always runs.
+    tree_ok = False
+    if not args.force and head_commit() == commit:
+        print(f'mesa-work already at {commit[:12]}')
+        tree_ok = True
 
+    if not tree_ok:
+        do_checkout(target, repo, mirror, commit, sparse)
+
+    have = head_commit()
+    if have != commit:
+        raise SystemExit(f'mesa-work HEAD is {have}, expected {commit}')
+
+    missing = [d for d in sparse if not (target / d).exists()]
+    if missing:
+        print(f'note: {len(missing)} sparse directories absent from the pin tree: '
+              + ', '.join(missing[:5]) + ('...' if len(missing) > 5 else ''))
+
+    print(f'mesa-work ready at {commit}')
+
+    # Shared tail: always runs, so no preparation step can be skipped by an early
+    # return the way prepare_submodules() once was.
+    apply_recorded_patches(args.framework, target, pins)
+    prepare_toolchain(args.framework)
+    prepare_gpu_references(args.framework)
+    prepare_submodules(args.framework)
+    return 0
+
+
+def do_checkout(target, repo, mirror, commit, sparse):
+    """Clone the pinned Mesa tree with the sparse worktree the builders expect."""
     # Start from a clean tree so a partial or wrong-SHA checkout cannot survive.
     if target.exists():
         print(f'removing {target}')
@@ -114,7 +138,7 @@ def main():
 
     # The pin lists directories only. `meson setup` also needs the meson.build file
     # at every level it descends into, and a directories-only sparse checkout omits
-    # those files. Two rounds of failures came from this:
+    # those files. One round of failures came from exactly this:
     #   meson.build:2526  subdir('src')  -> 'src/meson.build' missing
     # so the build files are added explicitly next to the pinned directories.
     # This Mesa revision names the option file meson.options, not meson_options.txt.
@@ -124,8 +148,8 @@ def main():
         'bin/meson.build',
         'src/meson.build',
     ]
-    # Every intermediate meson.build under a pinned subdirectory needs to be
-    # present to reach it, e.g. src/gallium/meson.build and
+    # Every intermediate meson.build on the way to a pinned subdirectory must be
+    # present too, e.g. src/gallium/meson.build and
     # src/gallium/auxiliary/meson.build for src/gallium/auxiliary/util .
     seen = set()
     for d in sparse:
@@ -158,23 +182,51 @@ def main():
     # run it once more so the root build files added above are actually written.
     run(['git', '-C', target, 'read-tree', '-mu', 'HEAD'])
     run(['git', '-C', target, 'reset', '--quiet', '--hard', commit])
-
-    have = head_commit()
-    if have != commit:
-        raise SystemExit(f'mesa-work HEAD is {have}, expected {commit}')
-
-    missing = [d for d in sparse if not (target / d).exists()]
-    if missing:
-        print(f'note: {len(missing)} sparse directories absent from the pin tree: '
-              + ', '.join(missing[:5]) + ('...' if len(missing) > 5 else ''))
-
-    print(f'mesa-work ready at {commit}')
     print(f'  sparse directories: {len(sparse)}')
 
-    apply_recorded_patches(args.framework, target, pins)
-    prepare_toolchain(args.framework)
-    prepare_gpu_references(args.framework)
-    return 0
+
+def prepare_submodules(framework):
+    """Initialise the UniXNU submodules the plugin build compiles against.
+
+    The framework clone is --filter=blob:none, so every submodule arrives as an
+    empty directory. build-tb710fu-gpu-addon.py only initialises
+    drivers/AdrenoMetal; the plugin build also compiles kits/AdrenoPM4 directly:
+
+        xcrun clang -std=c11 -c ROOT/kits/AdrenoPM4/AdrenoPM4.c -o pm4
+        clang: error: no such file or directory: '.../kits/AdrenoPM4/AdrenoPM4.c'
+
+    so the kits are initialised here. Anything already populated is left alone.
+    """
+    gitmodules = framework / '.gitmodules'
+    if not gitmodules.is_file():
+        print('no .gitmodules in the framework; skipping submodules')
+        return
+
+    wanted = ['kits/AdrenoPM4', 'kits/AdrenoFirmware', 'kits/AdrenoMetal']
+    import re
+    text = gitmodules.read_text()
+    declared = set(re.findall(r'^\s*path\s*=\s*(\S+)', text, re.M))
+    # Also pick up anything under kits/ that the plugin build might compile.
+    targets = [p for p in wanted if p in declared]
+    if not targets:
+        print('no relevant submodule paths declared; skipping')
+        return
+
+    for rel in targets:
+        path = framework / rel
+        populated = path.is_dir() and any(path.iterdir()) if path.exists() else False
+        if populated:
+            print(f'submodule {rel} already populated')
+            continue
+        print(f'initialising submodule {rel}')
+        result = subprocess.run(
+            ['git', '-C', str(framework), 'submodule', 'update', '--init', '--depth=1', rel],
+            capture_output=True, text=True)
+        if result.returncode:
+            raise SystemExit(f'submodule {rel} did not initialise:\n{result.stderr}')
+        if not (path.is_dir() and any(path.iterdir())):
+            raise SystemExit(f'submodule {rel} is still empty after update')
+    print(f'submodules ready: {", ".join(targets)}')
 
 
 def prepare_gpu_references(framework):

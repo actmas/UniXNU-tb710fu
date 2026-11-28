@@ -1,0 +1,36 @@
+ci(gpu-addon): initialise the kits submodules and stop duplicating the tail
+
+Run 46202031129 had every earlier layer working:
+
+  mesa patch series applied
+  venv modules mako, yaml, packaging present
+  metal2vulkan ready at 555b13d5, 3 pinned files verified
+  PASS: smoke shaders compiled and validated
+
+and then failed compiling a kit:
+
+  clang: error: no such file or directory: '.../kits/AdrenoPM4/AdrenoPM4.c'
+  clang: error: no input files
+
+The framework is cloned with --filter=blob:none, so every submodule arrives empty.
+build-tb710fu-gpu-addon.py only initialises drivers/AdrenoMetal, but
+build-adreno-metal-plugin.py also compiles kits/AdrenoPM4/AdrenoPM4.c directly.
+prepare_submodules() now initialises kits/AdrenoPM4 and kits/AdrenoFirmware,
+skipping any that are already populated, and fails loudly if one stays empty.
+
+The reason that step never ran is worth recording: main() had an early return for
+"HEAD already at the pin" that called prepare_toolchain() and returned, a second
+tail further down called the full set, and the early path silently skipped
+prepare_submodules(). The two tails are now one: the checkout moved into
+do_checkout(), the guarded block only decides whether to clone, and a single
+shared tail runs apply_recorded_patches, prepare_toolchain,
+prepare_gpu_references and prepare_submodules in that order.
+
+Verified locally against the prepared tree:
+
+  mesa-work already at 85fda3b3
+  mesa patch series already applied (23 patches)
+  toolchain step skipped on win32
+  metal2vulkan already at 555b13d5
+  submodule kits/AdrenoPM4 already populated
+  submodule kits/AdrenoFirmware already populated
