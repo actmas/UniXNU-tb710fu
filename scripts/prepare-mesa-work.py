@@ -220,15 +220,39 @@ def prepare_toolchain(framework):
 
     venv = cache / 'mesa-venv'
     meson_bin = venv / 'bin/meson'
+    # Mesa's meson.build checks three Python modules before it will configure:
+    #   :1101 mako >= 0.8.0   ('import mako')
+    #   :1126 PyYAML          ('import yaml')
+    #   :1140 packaging       (or distutils, which python@3.15 removed)
+    # Missing any of them stops setup with 'Problem encountered' and no other
+    # clue, so install all three and verify them here instead.
+    mesa_python_requirements = ['meson', 'ninja', 'mako', 'packaging', 'pyyaml']
+    mesa_python_modules = ['mako', 'yaml', 'packaging']
     if not meson_bin.exists():
         print(f'creating {venv}')
         run([sys.executable, '-m', 'venv', str(venv)])
         run([str(venv / 'bin/pip'), 'install', '--quiet', '--upgrade', 'pip'])
-        run([str(venv / 'bin/pip'), 'install', '--quiet', 'meson', 'ninja'])
+        run([str(venv / 'bin/pip'), 'install', '--quiet', *mesa_python_requirements])
     else:
         print(f'meson already at {meson_bin}')
+        run([str(venv / 'bin/pip'), 'install', '--quiet', *mesa_python_requirements])
     if not meson_bin.exists():
         raise SystemExit(f'{meson_bin} still missing after installing meson')
+
+    # Confirm the venv really satisfies Mesa's configure-time checks, so a missing
+    # module fails here with a clear message instead of inside meson's output.
+    probe = subprocess.run(
+        [str(venv / 'bin/python'), '-c',
+         'import importlib.util, sys\n'
+         'mods = ["mako", "yaml", "packaging"]\n'
+         'missing = [m for m in mods if importlib.util.find_spec(m) is None]\n'
+         'print("ok" if not missing else "missing: " + ",".join(missing))\n'
+         'sys.exit(0 if not missing else 1)'],
+        capture_output=True, text=True)
+    if probe.returncode != 0:
+        raise SystemExit('mesa-venv is missing modules Mesa requires: '
+                         + probe.stdout.strip() + '\n' + probe.stderr.strip())
+    print(f'  venv modules {", ".join(mesa_python_modules)} present')
 
     # Bison 3+ is taken from here before Xcode's. Prefer a system bison that is
     # new enough; only build one when the runner does not have it.

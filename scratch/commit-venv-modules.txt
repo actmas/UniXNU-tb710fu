@@ -1,0 +1,29 @@
+ci(gpu-addon): give the Mesa venv the three modules meson.build requires
+
+Run 46200304148 reached the meson configure step and failed with
+
+  .cache/mesa-work/meson.build:1141:2: ERROR: Problem encountered:
+  One of Python (3.x) packaging or distutils module is required.
+
+That is one of three module checks Mesa performs before it will configure:
+
+  meson.build:1101  mako >= 0.8.0   ('import mako')
+  meson.build:1126  PyYAML          ('import yaml')
+  meson.build:1140  packaging       (or distutils)
+
+python@3.15 on the runner removed distutils and ships none of the three, so the
+venv now installs meson, ninja, mako, packaging and pyyaml. The check runs before
+configure instead of surfacing as a bare 'Problem encountered'.
+
+Two bugs of mine found while wiring this up:
+
+  * the verification probe used `import importlib` and then importlib.util, which
+    raises AttributeError on 3.15; it imports importlib.util explicitly now.
+  * run() hard-coded check=True and forwarded **kw on top, so the brew fallback's
+    check=False collided. It uses kw.setdefault('check', True) now.
+
+Progress across runs, each failure a different layer:
+  46197595213  rev-parse HEAD -> 128        (tree absent)
+  46199675786  tu_knl_darwin.cc no such file (series not applied)
+  46200125968  run() got multiple 'check'    (my helper)
+  46200304148  meson: packaging/distutils    (venv modules)
