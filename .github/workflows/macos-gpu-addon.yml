@@ -55,6 +55,18 @@ jobs:
           git clone --filter=blob:none https://github.com/UniXNU/Adreno740.git .work/UniXNU/drivers/Adreno740
           git -C .work/UniXNU/drivers/Adreno740 checkout "${ADRENO740_COMMIT}"
 
+      - name: Pinned Mesa sources (prerequisite input, not built here)
+        run: |
+          set -euo pipefail
+          # build-turnip-darwin.py and the plugin build read .cache/mesa-work and
+          # never create it; on a fresh runner `git rev-parse HEAD` there returns
+          # 128 and the build dies before reaching the plugin. UniXNU's migration
+          # guide lists this tree as a prerequisite, so preparing it is our step.
+          # The pins (repository, commit, sparse_directories) come from the
+          # framework's own scripts/data/adreno-compiler-inputs.json so the tree
+          # matches what the builders verify.
+          python3 scripts/prepare-mesa-work.py --framework .work/UniXNU
+
       - name: Tools
         run: |
           set -euo pipefail
