@@ -70,8 +70,11 @@ jobs:
       - name: Tools
         run: |
           set -euo pipefail
-          brew install llvm lld cmake dtc mtools glslang unifdef || true
-          for tool in glslangValidator cmake dtc mtools ninja; do
+          # shaderc provides glslc and spirv-tools provides spirv-val; the plugin
+          # build runs scripts/gen-turnip-smoke-shaders.py, which calls both by name
+          # on the AdrenoMetal smoke shaders.
+          brew install llvm lld cmake dtc mtools glslang unifdef shaderc spirv-tools || true
+          for tool in glslangValidator cmake dtc mtools ninja glslc spirv-val; do
             command -v "${tool}" >/dev/null || { echo "${tool} missing" >&2; exit 1; }
           done
           rustup toolchain install 1.98.0 --profile minimal --component rust-src

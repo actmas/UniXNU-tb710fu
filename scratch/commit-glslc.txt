@@ -1,0 +1,28 @@
+ci(gpu-addon): install glslc and spirv-val for the smoke shaders
+
+Run 46200915110 is the first one where Turnip itself built: build-turnip-darwin.py
+completed and the workflow moved on to build-adreno-metal-plugin.py, which failed at
+
+  FileNotFoundError: [Errno 2] No such file or directory: 'glslc'
+  Command ['python3', 'scripts/gen-turnip-smoke-shaders.py'] returned non-zero
+
+That script compiles the AdrenoMetal smoke shaders and validates the result:
+
+  glslc --target-env=vulkan1.1 -O <shader> -o <spv>
+  spirv-val --target-env vulkan1.1 <spv>
+
+Neither tool was installed. They come from shaderc and spirv-tools, so both are
+added to the brew list and to the post-install presence check.
+
+The rest of the plugin toolchain is already satisfied or comes from Xcode:
+llvm-objcopy resolves from /opt/homebrew/opt/llvm/bin (llvm is installed), and
+strip, codesign and xcrun are in the runner image. cargo 1.98.0 is installed by the
+Tools step.
+
+Progress across runs, each a different layer:
+  46197595213  rev-parse HEAD -> 128          (tree absent)
+  46199675786  tu_knl_darwin.cc no such file  (series not applied)
+  46200125968  run() got multiple 'check'     (my helper)
+  46200304148  meson: packaging/distutils     (venv modules)
+  46200651550  src/meson.build missing        (sparse levels)
+  46200915110  glslc missing                  (shader tools)
