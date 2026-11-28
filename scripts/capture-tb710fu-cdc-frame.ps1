@@ -25,8 +25,6 @@ function Invoke-Tb710fuCdcFrameCapture {
     $resolvedPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($TranscriptPath)
     $null = [System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($resolvedPath))
     $originalWriteTimeout = $Port.WriteTimeout
-    $transcript = [System.IO.StreamWriter]::new($resolvedPath, $false, [System.Text.UTF8Encoding]::new($false))
-    $transcript.AutoFlush = $true
     $timer = [System.Diagnostics.Stopwatch]::StartNew()
     $receive = @{ Tail = '' }
     $prefix = 'TB710FU FRAME '
@@ -79,7 +77,9 @@ function Invoke-Tb710fuCdcFrameCapture {
         } while ($timer.ElapsedMilliseconds -lt $Deadline)
     }
 
+    $transcript = [System.IO.StreamWriter]::new($resolvedPath, $false, [System.Text.UTF8Encoding]::new($false))
     try {
+        $transcript.AutoFlush = $true
         $readyDeadline = [Math]::Min($ReadyTimeoutMs, $CaptureTimeoutMs)
         $status = $null
         for ($attempt = 0; $attempt -lt $RowAttempts -and $timer.ElapsedMilliseconds -lt $readyDeadline; $attempt++) {
@@ -114,6 +114,7 @@ function Invoke-Tb710fuCdcFrameCapture {
                     $transcript.WriteLine($status.Record)
                     break
                 }
+                if ($state -eq 'idle') { $command = 'frame arm' }
             }
             $remaining = $readyDeadline - $timer.ElapsedMilliseconds
             if ($remaining -gt 0) { Start-Sleep -Milliseconds ([int][Math]::Min($PollIntervalMs, $remaining)) }
