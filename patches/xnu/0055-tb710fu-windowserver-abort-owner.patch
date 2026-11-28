@@ -1,0 +1,156 @@
+Capture WindowServer SIGABRT on the thread that committed to process exit,
+while the task's user map is still available and the proc lock is released.
+
+Build 46177703512 reported SIGABRT using the 0051 probe in proc_exit(),
+which runs on the last terminating thread, potentially a different thread.
+Use the existing backtrace_user(), build_signal_reason() kcdata and dyld
+image-info interfaces from XNU ac9718fb1af618d5ce8678d0dc6e8a58f252216f.
+The first two eligible aborts include the signal sender when available,
+a sanitized exit-reason description, up to 16 frames and best-effort
+cache/executable identities. Load address zero means the executable UUID
+was not found in the first 32 entries of dyld's non-cache image UUID array.
+No register or stack contents are interpreted as strings on this path.
+The 0051 probe remains for non-SIGABRT exits and the ordinary exit
+status/reason log still reports every exit selected by its existing policy.
+
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+index bc252c1..972944d 100644
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -1646,6 +1646,111 @@ exit1_internal(proc_t p, int rv, int *retval, boolean_t thread_can_terminate, bo
+ 	return exit_with_reason(p, rv, retval, thread_can_terminate, perf_notify, jetsam_flags, OS_REASON_NULL);
+ }
+ 
++#if (DEVELOPMENT || DEBUG) && defined(__arm64__)
++/* Log only fields explicitly stored in the exit reason by XNU. */
++static void
++tb710fu_ws_reason_text(kcdata_iter_t fields, uint32_t type, char *text, size_t capacity)
++{
++	kcdata_iter_t item = kcdata_iter_find_type(fields, type);
++	if (!kcdata_iter_valid(item)) {
++		return;
++	}
++
++	const unsigned char *bytes = kcdata_iter_payload(item);
++	size_t limit = MIN((size_t)kcdata_iter_size(item), capacity - 1);
++	size_t i = 0;
++	for (; i < limit && bytes[i] != '\0'; i++) {
++		text[i] = bytes[i] >= 0x20 && bytes[i] <= 0x7e ? (char)bytes[i] : '?';
++	}
++	text[i] = '\0';
++}
++
++static void
++tb710fu_ws_abort(proc_t p, task_t task, int status, os_reason_t reason)
++{
++	static _Atomic unsigned int logged;
++	unsigned int index = atomic_load_explicit(&logged, memory_order_relaxed);
++	do {
++		if (index >= 2) {
++			return;
++		}
++	} while (!atomic_compare_exchange_weak_explicit(&logged, &index, index + 1,
++	    memory_order_relaxed, memory_order_relaxed));
++
++	pid_t pid = proc_getpid(p);
++	pid_t sender = -1;
++	char sender_name[sizeof(p->p_name)] = "-";
++	char message[160] = "-";
++	if (reason != OS_REASON_NULL && reason->osr_kcd_buf != NULL && reason->osr_bufsize != 0) {
++		kcdata_iter_t fields = kcdata_iter(reason->osr_kcd_buf, reason->osr_bufsize);
++		if (kcdata_iter_valid(fields) && kcdata_iter_type(fields) == KCDATA_BUFFER_BEGIN_OS_REASON) {
++			if (reason->osr_namespace == OS_REASON_SIGNAL) {
++				kcdata_iter_t item = kcdata_iter_find_type(fields, KCDATA_TYPE_PID);
++				if (kcdata_iter_valid(item) && kcdata_iter_size(item) == sizeof(sender)) {
++					memcpy(&sender, kcdata_iter_payload(item), sizeof(sender));
++				}
++				tb710fu_ws_reason_text(fields, KCDATA_TYPE_PROCNAME, sender_name, sizeof(sender_name));
++			}
++			tb710fu_ws_reason_text(fields, EXIT_REASON_USER_DESC, message, sizeof(message));
++		}
++	}
++
++	printf("TB710FU WSABORT pid=%d tid=%llu status=%#x reason=%u:%llu flags=%#llx sender=%d (%s) desc=%s\n",
++	    pid, (unsigned long long)thread_tid(current_thread()), status,
++	    reason != OS_REASON_NULL ? reason->osr_namespace : 0,
++	    reason != OS_REASON_NULL ? (unsigned long long)reason->osr_code : 0,
++	    reason != OS_REASON_NULL ? (unsigned long long)reason->osr_flags : 0,
++	    sender, sender_name, message);
++
++	uintptr_t frames[16];
++	struct backtrace_user_info btinfo = BTUINFO_INIT;
++	unsigned int count = backtrace_user(frames, (unsigned int)(sizeof(frames) / sizeof(frames[0])), NULL, &btinfo);
++	printf("TB710FU WSABORT trace pid=%d count=%u error=%d info=%#x\n",
++	    pid, count, btinfo.btui_error, (unsigned int)btinfo.btui_info);
++	for (unsigned int i = 0; i < count; i++) {
++		printf("TB710FU WSABORT frame pid=%d index=%u pc=0x%llx\n", pid, i,
++		    (unsigned long long)frames[i]);
++	}
++
++	struct proc_uniqidentifierinfo identity;
++	proc_piduniqidentifierinfo(p, &identity);
++	uuid_string_t executable_uuid;
++	uuid_unparse(identity.p_uuid, executable_uuid);
++
++	struct user64_dyld_all_image_infos images = {};
++	user_addr_t infos_address = task_get_all_image_info_addr(task);
++	int error = infos_address != 0 ? copyin(infos_address, &images, sizeof(images)) : ENOENT;
++	if (error != 0 || images.version < 15) {
++		printf("TB710FU WSABORT dyld pid=%d error=%d version=%u executable=%s\n",
++		    pid, error, images.version, executable_uuid);
++		return;
++	}
++
++	user_addr_t executable_base = 0;
++	if (images.uuidArray != 0 && !uuid_is_null(identity.p_uuid)) {
++		user_addr_t entry = images.uuidArray;
++		uint64_t limit = MIN(images.uuidArrayCount, 32ULL);
++		for (uint64_t i = 0; i < limit && entry <= UINT64_MAX - sizeof(struct user64_dyld_uuid_info); i++) {
++			struct user64_dyld_uuid_info image;
++			if (copyin(entry, &image, sizeof(image)) != 0) {
++				break;
++			}
++			if (uuid_compare(image.imageUUID, identity.p_uuid) == 0) {
++				executable_base = image.imageLoadAddress;
++				break;
++			}
++			entry += sizeof(image);
++		}
++	}
++
++	uuid_string_t cache_uuid;
++	uuid_unparse(images.sharedCacheUUID, cache_uuid);
++	printf("TB710FU WSABORT dyld pid=%d cache=%s base=0x%llx slide=0x%llx executable=%s load=0x%llx\n",
++	    pid, cache_uuid, (unsigned long long)images.sharedCacheBaseAddress,
++	    (unsigned long long)images.sharedCacheSlide, executable_uuid, (unsigned long long)executable_base);
++}
++#endif
++
+ /*
+  * NOTE: exit_with_reason drops a reference on the passed exit_reason
+  */
+@@ -1768,6 +1873,14 @@ exit_with_reason(proc_t p, int rv, int *retval, boolean_t thread_can_terminate,
+ 	proc_transend(p, 1);
+ 	proc_unlock(p);
+ 
++#if (DEVELOPMENT || DEBUG) && defined(__arm64__)
++	/* The exiting task still owns its map, and this thread won the exit race. */
++	if (task != TASK_NULL && get_threadtask(self) == task && task_get_64bit_addr(task) &&
++	    WTERMSIG(rv) == SIGABRT && strcmp(p->p_comm, "WindowServer") == 0) {
++		tb710fu_ws_abort(p, task, rv, exit_reason);
++	}
++#endif
++
+ 	proc_prepareexit(p, rv, perf_notify);
+ 
+ 	/* Last thread to terminate will call proc_exit() */
+@@ -2541,7 +2654,8 @@ proc_exit(proc_t p)
+ 		}
+ 	}
+ #if (DEVELOPMENT || DEBUG) && defined(__arm64__)
+-	if (exitval != 0 && strcmp(p->p_comm, "WindowServer") == 0) {
++	/* Last terminating thread; SIGABRT is diagnosed earlier on the exit owner. */
++	if (exitval != 0 && WTERMSIG(exitval) != SIGABRT && strcmp(p->p_comm, "WindowServer") == 0) {
+ 		static int ws_exit_logged = 0;
+ 		if (ws_exit_logged < 2) {
+ 			ws_exit_logged++;

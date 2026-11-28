@@ -243,6 +243,9 @@ struct CoreState {
 };
 
 CoreState gCore;
+uint32_t gFenceWaitTimeouts;
+uint32_t gRingKickErrors;
+uint32_t gRingKickExhausted;
 
 int issueFenceSelfTest(uint32_t *observed);
 int writeFirmwareToBuffer(const char *name, uint64_t expectedBytes, const char *sha,
@@ -1292,6 +1295,7 @@ int ringKick(uint32_t wptr)
             return -1;
         }
     }
+    ++gRingKickExhausted;
     return 0;
 }
 
@@ -1628,6 +1632,34 @@ bool tb710fu_gpu_core_ring_ready(void)
     return gCore.ringReady;
 }
 
+extern "C" void tb710fu_gpu_report_progress(void)
+{
+    if (!gCore.ringReady || !gCoreLock) {
+        printf("TB710FU GPU: progress ring=not-ready\n");
+        return;
+    }
+    if (!IOLockTryLock(gCoreLock)) {
+        printf("TB710FU GPU: progress ring=busy\n");
+        return;
+    }
+    const uint32_t seq = gCore.ringSeq;
+    const uint32_t wptr = gCore.ringWptr;
+    const uint32_t submits = gCore.report->submitCount;
+    const uint32_t mapped = gCore.report->boMapped;
+    const uint32_t kickErrors = gRingKickErrors;
+    const uint32_t kickExhausted = gRingKickExhausted;
+    uint32_t br = 0, bv = 0;
+    // Read the memory-backed fence page used by WaitFence. No GX MMIO on CDC.
+    cpuInvalidate(gCore.fence.cpu, 64);
+    memcpy(&br, gCore.fence.cpu + 4, sizeof(br));
+    memcpy(&bv, gCore.fence.cpu + 12, sizeof(bv));
+    IOLockUnlock(gCoreLock);
+    printf("TB710FU GPU: progress seq=%u br=%u bv=%u wptr=0x%x submits=%u mapped=%u "
+           "kick_errors=%u kick_exhausted=%u wait_timeouts=%u\n",
+           seq, br, bv, wptr, submits, mapped, kickErrors, kickExhausted,
+           __atomic_load_n(&gFenceWaitTimeouts, __ATOMIC_RELAXED));
+}
+
 int tb710fu_gpu_core_map_bo(IOMemoryDescriptor *memory, uint64_t iova, uint64_t bytes,
                             uint32_t permissions, uint32_t writeback, uint32_t shareability)
 {
@@ -1719,8 +1751,7 @@ int tb710fu_gpu_core_wait_fence(uint64_t fence, uint64_t timeoutNs, uint32_t *ob
         }
     }
     if (timeoutNs >= 10000000ull) {
-        static volatile uint32_t gTimeoutLogged = 0;
-        if (__atomic_fetch_add(&gTimeoutLogged, 1u, __ATOMIC_RELAXED) < 4u) {
+        if (__atomic_fetch_add(&gFenceWaitTimeouts, 1u, __ATOMIC_RELAXED) < 4u) {
             uint32_t rbbm = 0, cpInt = 0, rptr = 0, bvRptr = 0, hwf = 0, int0 = 0, ib1Rem = 0, bvVal = 0, cb0Fsr = 0, farLo = 0, farHi = 0;
             gpuRead(TBGPU_RBBM_STATUS_BYTES, &rbbm);
             gpuRead(0x0803u * 4u, &cpInt);
@@ -1896,7 +1927,9 @@ int tb710fu_gpu_core_submit(const uint64_t *iovas, const uint64_t *bytes, uint32
     }
     gCore.ringWptr = writer.dwords & (ringDwords - 1);
     gCore.ringSeq = seq;
-    ringKick(gCore.ringWptr);
+    if (ringKick(gCore.ringWptr) != 0) {
+        ++gRingKickErrors;
+    }
     gCore.report->submitCount++;
     if (gCoreLock) {
         IOLockUnlock(gCoreLock);

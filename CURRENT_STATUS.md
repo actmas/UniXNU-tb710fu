@@ -1,5 +1,12 @@
 # Current status · 2026-11-29
 
+## 软件合成可行性与 GPU 停帧定位
+
+- 固定 UniXNU `0c1bac3d51a3009dca1708b15a5198f4b43d057a` 的 `sheng-mataht` 在 macOS 26.5 `25F71` 用同版本 SkyLight 和 QuartzCore 代码补丁实现了 CPU 合成桌面。`sheng` 的 macOS 27.3 `26C5035r` 对照在插件加载失败、缺少可用 Metal 设备后退出 `WindowServer`。TB710FU 的 pre-Metal 构建也有同一句断言。因此尚无把本板 `26C5035r` 直接切到软件合成的既有参数。`offline-legacy-cpu-present=1` 仍是 CPU 写屏和退休。
+- 抓帧版确认源 IOSurface 里已经是黑底，登录框和右上角图标有像素。此前照片中的绿色横带未取到同帧。GPU BR/BV 仍在推进时记录过短 fence 超时。`WindowServer` 后来收到 `SIGABRT`，GPU 超时与退出的因果待查。
+- 新增只读 CDC `gpu` 采样软件提交序号、BR/BV 完成和映射计数。GPU 锁忙时立即返回，不访问 GX 寄存器。运行期记录 `ringKick` 返回错误和 AHB 重发耗尽，以区分指令执行停住和提交未及时送达。调度和提交行为维持现有语义。
+- `0055` 在 `exit_with_reason()` 解锁后、`proc_prepareexit()` 前诊断前两次合格的 `WindowServer` SIGABRT。记录 XNU signal reason 中的发送方、负责退出的线程回溯及 dyld UUID/slide。上一版 `proc_exit()` 的回溯来自最后退出的线程。`0055` 在固定 XNU 输入的完整有序补丁栈上回放通过，实机尚待验证。
+
 ## 全黑画面定位
 
 - 默认 GOP 的 `46173125163` 实机画面全黑。该轮后段日志记录 607 次 CPU 拷贝和退休，显式 blank swap 为 0。后续 Windows 仍枚举 `COM5`，但打开端口失败，未取得全黑反馈后的实时快照。
