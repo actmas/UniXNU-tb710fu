@@ -1570,6 +1570,61 @@ int writeFirmwareToBuffer(const char *name, uint64_t expectedBytes, const char *
     return 0;
 }
 
+void logFenceTimeout(uint32_t count, uint64_t fence, uint32_t lastValue)
+{
+    uint64_t nowNs = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &nowNs);
+    uint32_t bv = 0;
+    memcpy(&bv, gCore.fence.cpu + 12, sizeof(bv));
+    uint32_t submitted = 0, swWptr = 0;
+    const bool haveSubmitState = gCoreLock && IOLockTryLock(gCoreLock);
+    if (haveSubmitState) {
+        submitted = gCore.ringSeq;
+        swWptr = gCore.ringWptr;
+        IOLockUnlock(gCoreLock);
+    }
+    uint32_t power = UINT32_MAX, ahb = UINT32_MAX;
+    gmuRead(TBGPU_GMU_AHB_FENCE_STATUS, &ahb);
+    // The SPTPRAC power/clock check is the one used before stage 8 GX reads.
+    if (gmuRead(TBGPU_GMU_SPTPRAC_PWR_CLK_STATUS, &power) != 0 || (power & 3u)) {
+        IOLog("TB710FU GPU: wait_fence timeout want=%llu obs=%u bv=%u n=%u us=%llu "
+              "gx_sample=0 sptprac=0x%x ahb=0x%x\n",
+              (unsigned long long)fence, lastValue, bv, count,
+              (unsigned long long)(nowNs / 1000u), power, ahb);
+        return;
+    }
+    // a6xx.xml (A7XX); all register offsets below are dwords in the XML.
+    uint32_t rptr = UINT32_MAX, bvRptr = UINT32_MAX, hwWptr = UINT32_MAX;
+    uint32_t ib1 = UINT32_MAX, ib2 = UINT32_MAX, bvIb1 = UINT32_MAX, bvIb2 = UINT32_MAX;
+    uint32_t rbbm = UINT32_MAX, int0 = UINT32_MAX, cpInt = UINT32_MAX, hwf = UINT32_MAX;
+    gpuRead(TBGPU_CP_RB_RPTR, &rptr);
+    gpuRead(0x0a66u * 4u, &bvRptr);
+    gpuRead(TBGPU_CP_RB_WPTR, &hwWptr);
+    gpuRead(TBGPU_CP_IB1_BUFSZ, &ib1);
+    gpuRead(TBGPU_CP_IB2_BUFSZ, &ib2);
+    gpuRead(0x0a70u * 4u, &bvIb1);
+    gpuRead(0x0a74u * 4u, &bvIb2);
+    gpuRead(TBGPU_RBBM_STATUS_BYTES, &rbbm);
+    gpuRead(0x0201u * 4u, &int0);
+    gpuRead(0x0823u * 4u, &cpInt);
+    gpuRead(0x0821u * 4u, &hwf);
+    const uint32_t fsr = tb710fu_gpu_smmu_bank_fault(&gCore.smmu, 0);
+    uint32_t farLo = UINT32_MAX, farHi = UINT32_MAX;
+    if (gCore.windows.smmu && gCore.smmu.bankOffset[0]) {
+        const uint32_t cb0 = gCore.smmu.bankOffset[0];
+        tb710fu_gpu_read32(gCore.windows.smmu, cb0 + 0x60u, &farLo);
+        tb710fu_gpu_read32(gCore.windows.smmu, cb0 + 0x64u, &farHi);
+    }
+    IOLog("TB710FU GPU: wait_fence timeout want=%llu obs=%u bv=%u n=%u us=%llu "
+          "sw_valid=%u seq=%u wptr=0x%x hw_wptr=0x%x rptr=0x%x bv_rptr=0x%x "
+          "ib1rem=0x%x ib2rem=0x%x bv_ib1rem=0x%x bv_ib2rem=0x%x sptprac=0x%x ahb=0x%x "
+          "rbbm=0x%x int0=0x%x hwf=0x%x cp_int=0x%x cb0fsr=0x%x far_raw=0x%llx\n",
+          (unsigned long long)fence, lastValue, bv, count, (unsigned long long)(nowNs / 1000u),
+          (unsigned)haveSubmitState, submitted, swWptr, hwWptr, rptr, bvRptr,
+          ib1, ib2, bvIb1, bvIb2, power, ahb, rbbm, int0, hwf, cpInt, fsr,
+          ((unsigned long long)farHi << 32) | farLo);
+}
+
 }  // namespace
 
 /* ---- public API ------------------------------------------------------- */
@@ -1751,25 +1806,11 @@ int tb710fu_gpu_core_wait_fence(uint64_t fence, uint64_t timeoutNs, uint32_t *ob
         }
     }
     if (timeoutNs >= 10000000ull) {
-        if (__atomic_fetch_add(&gFenceWaitTimeouts, 1u, __ATOMIC_RELAXED) < 4u) {
-            uint32_t rbbm = 0, cpInt = 0, rptr = 0, bvRptr = 0, hwf = 0, int0 = 0, ib1Rem = 0, bvVal = 0, cb0Fsr = 0, farLo = 0, farHi = 0;
-            gpuRead(TBGPU_RBBM_STATUS_BYTES, &rbbm);
-            gpuRead(0x0803u * 4u, &cpInt);
-            gpuRead(TBGPU_CP_RB_RPTR, &rptr);
-            gpuRead(0x0a66u * 4u, &bvRptr);
-            gpuRead(0x0821u * 4u, &hwf);
-            gpuRead(0x0201u * 4u, &int0);
-            gpuRead(0x092au * 4u, &ib1Rem);
-            memcpy(&bvVal, gCore.fence.cpu + 12, sizeof(bvVal));
-            if (gCore.windows.smmu && gCore.smmu.bankOffset[0]) {
-                const uint32_t cb0 = gCore.smmu.bankOffset[0];
-                tb710fu_gpu_read32(gCore.windows.smmu, cb0 + 0x58u, &cb0Fsr);
-                tb710fu_gpu_read32(gCore.windows.smmu, cb0 + 0x60u, &farLo);
-                tb710fu_gpu_read32(gCore.windows.smmu, cb0 + 0x64u, &farHi);
-            }
-            IOLog("TB710FU GPU: wait_fence timeout want=%llu obs=%u bv=%u rptr=0x%x bv_rptr=0x%x wptr=0x%x ib1rem=0x%x rbbm=0x%x int0=0x%x hwf=0x%x cp_int=0x%x cb0fsr=0x%x far=0x%llx\n",
-                  (unsigned long long)fence, lastValue, bvVal, rptr, bvRptr, gCore.ringWptr,
-                  ib1Rem, rbbm, int0, hwf, cpInt, cb0Fsr, ((unsigned long long)farHi << 32) | farLo);
+        const uint32_t count = __atomic_add_fetch(&gFenceWaitTimeouts, 1u, __ATOMIC_RELAXED);
+        // Keep the first four snapshots and then 8, 16, 32, ... to retain
+        // late stalls without MMIO or console traffic on every polling retry.
+        if (count && (count <= 4u || (count & (count - 1u)) == 0u)) {
+            logFenceTimeout(count, fence, lastValue);
         }
     }
     return -1;

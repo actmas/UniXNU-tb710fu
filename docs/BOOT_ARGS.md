@@ -64,6 +64,7 @@ tb710fu-touch=3 tb710fu-keys=1
 | Argument | Value | Purpose |
 |---|---|---|
 | `gpu-power=9` | `9` | Full Adreno 750 bring-up ladder: stages 1–9 (GCC/GPUCC clocks, CX/GX GDSCR, SMMU CB0 4 KiB tables, GMU firmware + HFI, ZAP secure exit, CP ring, NativeAdrenoABI v2 live). |
+| `swaptest=1` | Off by default | Runs the packaged Turnip colour test once in WindowServer. COM5 reports independent GPU readbacks for device memory and imported host memory in SYSMEM and GMEM. |
 | `gpu-metal=1` | `1` | Publishes `AGXAccelerator` (`MetalPluginName=NativeAdrenoMetal`, `MetalPluginClassName=NativeAdrenoMetalDevice`) and serves `AGXDeviceUserClient`. |
 | `gpu-addon=1` | `1` | Stages `/Library/GPUBundles/NativeAdrenoMetal.bundle` (13 files) and shader cache from the combined `GpuAddon` payload. |
 

@@ -34,6 +34,7 @@
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSMetaClass.h>
 #include <libkern/libkern.h>
+#include <pexpert/pexpert.h>
 #include <string.h>
 
 extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
@@ -41,6 +42,15 @@ extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
 namespace {
 const uint32_t kTunnelMagic = 0x4e544e4c;  /* 'NTNL' */
 const uint32_t kProbeMethod = 0xffffffffu;
+// NativeGpuTrace.h, sent by the pinned NativeTurnipSwapTest.h through Turnip.
+const uint32_t kGpuTraceMethod = 0x7102u;
+struct SwapTestRecord {
+    uint64_t sequence, us;
+    uint32_t event, pid;
+    uint64_t value0;
+    char text[11 * sizeof(uint64_t)];  // NativeGpuTraceRecord::value[1..11]
+};
+static_assert(sizeof(SwapTestRecord) == 120, "NativeGpuTraceRecord wire size");
 const uint64_t kMaxBoBytes = 128ull * 1024 * 1024;
 const unsigned kMaxBo = 32768;
 const unsigned kMaxMetadata = 64;
@@ -112,6 +122,7 @@ private:
     uint64_t fVaSize = 0;
     int32_t fVaSlot = -1;
     uint32_t fNotesPrinted = 0;
+    bool fSwapTestEnabled = false;
     bool ensureVaSlice(void);
     void releaseVaSlice(void);
 };
@@ -150,17 +161,70 @@ bool plausible(const void *pointer, uint32_t bytes)
     return bytes == 0 || pointer != nullptr;
 }
 
-bool takeSubmitRejectLog()
+bool takeLogSlot(uint32_t &logged, uint32_t limit)
 {
-    static uint32_t logged = 0;
     uint32_t count = __atomic_load_n(&logged, __ATOMIC_RELAXED);
-    while (count < 4u) {
+    while (count < limit) {
         if (__atomic_compare_exchange_n(&logged, &count, count + 1u, false,
                                         __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
             return true;
         }
     }
     return false;
+}
+
+bool takeSubmitRejectLog()
+{
+    static uint32_t logged = 0;
+    return takeLogSlot(logged, 4);
+}
+
+bool consumeSwapNumber(const char *&text)
+{
+    const char *start = text;
+    while (*text >= '0' && *text <= '9') ++text;
+    return text != start && text - start <= 10;
+}
+
+// The probe emits four six-digit BGR samples, the row pitch and an error code.
+// It also reports a setup step or a missing host-import extension.
+bool isSwapTestReport(const char *text)
+{
+    if (strncmp(text, "swap setup e", 12) == 0) {
+        return text[12] >= '1' && text[12] <= '6' && text[13] == '\0';
+    }
+    if (strcmp(text, "swap host unsupported") == 0) return true;
+    if (strncmp(text, "swap dev", 8) == 0) text += 8;
+    else if (strncmp(text, "swap host", 9) == 0) text += 9;
+    else return false;
+    if (*text != 's' && *text != 'g') return false;
+    ++text;
+    for (char label = 'A'; label <= 'D'; ++label) {
+        if (*text++ != ' ' || *text++ != label) return false;
+        for (unsigned i = 0; i < 6; ++i) {
+            const char ch = *text++;
+            if (!(ch >= '0' && ch <= '9') && !(ch >= 'a' && ch <= 'f')) return false;
+        }
+    }
+    if (strncmp(text, " p", 2) != 0) return false;
+    text += 2;
+    if (!consumeSwapNumber(text) || strncmp(text, " e", 2) != 0) return false;
+    text += 2;
+    return consumeSwapNumber(text) && *text == '\0';
+}
+
+IOReturn reportSwapTest(const uint8_t *input, uint32_t inSize, uint32_t outSize)
+{
+    if (!input || inSize != sizeof(SwapTestRecord) || outSize != 0) return kIOReturnBadArgument;
+    SwapTestRecord record;
+    memcpy(&record, input, sizeof(record));
+    if (record.event != 65 || memcmp(record.text, "swap ", 5) != 0) return kIOReturnUnsupported;
+    if (memchr(record.text, '\0', sizeof(record.text)) == nullptr || !isSwapTestReport(record.text)) {
+        return kIOReturnBadArgument;
+    }
+    static uint32_t logged = 0;
+    if (takeLogSlot(logged, 8)) IOLog("TB710FU GPU: swaptest %s\n", record.text + 5);
+    return kIOReturnSuccess;
 }
 
 void logSubmitRequestReject(const char *reason, const NativeAdrenoAbiSubmit &request)
@@ -243,6 +307,8 @@ bool AGXDeviceUserClient::initWithTask(task_t owningTask, void *securityID, UInt
     if (!IOUserClient::initWithTask(owningTask, securityID, type, properties)) {
         return false;
     }
+    uint32_t swapTest = 0;
+    fSwapTestEnabled = PE_parse_boot_argn("swaptest", &swapTest, sizeof(swapTest)) && swapTest == 1;
     fTask = owningTask;
     (void)type;
     fLock = IOLockAlloc();
@@ -820,6 +886,10 @@ IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector, IOExternalMethod
             method = header[1];
             payload = 8;
         }
+    }
+    if (method == kGpuTraceMethod) {
+        if (!fSwapTestEnabled) return kIOReturnUnsupported;
+        return reportSwapTest(input ? input + payload : nullptr, inputSize - payload, outputSize);
     }
     IOReturn ret = run(method, input ? input + payload : nullptr, inputSize - payload,
                        output, outputSize);
