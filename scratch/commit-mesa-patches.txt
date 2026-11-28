@@ -1,0 +1,36 @@
+ci(gpu-addon): apply the recorded Mesa patch series after the checkout
+
+Run 46199675786 got past the missing tree and failed one layer deeper:
+
+  Recorded Mesa patch sequence differs: patches/mesa/turnip-darwin-sweep-retired-on-cache-miss.patch
+  error: src/freedreno/vulkan/tu_knl_darwin.cc: No such file or directory
+
+validate_recorded_patches() (scripts/mesa_patch_identity.py) copies the files the
+series touches into a scratch tree and reverse-applies the series to prove it
+reconstructs the pinned source. Four of those files do not exist in the commit,
+they are created by the patches:
+
+  src/freedreno/vulkan/tu_knl_darwin.cc       <- turnip-darwin-kmd.patch, new file
+  src/freedreno/vulkan/tu_builtin_cache.cc
+  src/freedreno/vulkan/tu_builtin_cache.h
+  src/freedreno/vulkan/tu_frame_diagnostic.h
+
+So the tree the builders expect is the pin with all 23 recorded patches applied,
+not the bare pin. prepare-mesa-work.py now applies them in the pinned order and
+skips any patch whose reverse check already passes, so re-running is safe.
+
+Two smaller fixes found by running it:
+
+  * git -C <tree> apply <relative-path> resolves the path against the tree, so the
+    patch paths are resolved to absolute first.
+  * the early "already at the pinned commit" return skipped the patch step
+    entirely, which made a re-run a no-op. It now continues to the series check.
+
+Local verification on Windows: HEAD 85fda3b36405, 23/23 patches applied, 24 files
+modified, 4 new files including tu_knl_darwin.cc and tu_builtin_cache.cc. The
+toolchain step (mesa-venv/mesa-tools) cannot run here because it needs bin/pip and
+a Bison 3, both macOS runner concerns.
+
+The same commit prepares .cache/mesa-venv (meson, ninja) and .cache/mesa-tools/bin
+(GNU Bison 3+, since Xcode ships 2.3 and Mesa ir3 needs -Wcounterexamples) so the
+next layer does not need another round trip.

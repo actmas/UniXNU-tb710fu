@@ -68,7 +68,12 @@ def main():
     if not args.force:
         have = head_commit()
         if have == commit:
+            # The commit is right, but the builders need the recorded patch series
+            # applied too, so fall through and let apply_recorded_patches() decide
+            # whether there is anything left to do.
             print(f'mesa-work already at {commit[:12]}')
+            apply_recorded_patches(args.framework, target, pins)
+            prepare_toolchain(args.framework)
             return 0
 
     # Start from a clean tree so a partial or wrong-SHA checkout cannot survive.
@@ -142,7 +147,134 @@ def main():
 
     print(f'mesa-work ready at {commit}')
     print(f'  sparse directories: {len(sparse)}')
+
+    apply_recorded_patches(args.framework, target, pins)
+    prepare_toolchain(args.framework)
     return 0
+
+
+def apply_recorded_patches(framework, target, pins):
+    """Apply the recorded Mesa patch series on top of the pinned commit.
+
+    build-turnip-darwin.py runs validate_recorded_patches(), which copies the
+    files the series touches into a scratch tree and reverse-applies the series to
+    prove it reconstructs the pinned source. Four files the series needs do not
+    exist in the commit at all -- they are created by the patches:
+
+        src/freedreno/vulkan/tu_knl_darwin.cc
+        src/freedreno/vulkan/tu_builtin_cache.cc
+        src/freedreno/vulkan/tu_builtin_cache.h
+        src/freedreno/vulkan/tu_frame_diagnostic.h
+
+    So the tree the builders expect is not the bare pin, it is the pin with the
+    whole series applied. Without this the validator fails with
+    'Recorded Mesa patch sequence differs' / 'tu_knl_darwin.cc: No such file'.
+    """
+    recorded = pins.get('patches') or []
+    if not recorded:
+        print('no recorded Mesa patch series; tree left at the pin')
+        return
+
+    # Already applied? A patch whose reverse check passes is in the tree.
+    def applied(patch_path):
+        return subprocess.run(
+            ['git', '-C', str(target), 'apply', '--reverse', '--check', str(patch_path.resolve())],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+
+    if all(applied(framework / p) for p in recorded):
+        print(f'mesa patch series already applied ({len(recorded)} patches)')
+        return
+
+    print(f'applying {len(recorded)} recorded Mesa patches in order')
+    for name in recorded:
+        patch_path = framework / name
+        if not patch_path.is_file():
+            raise SystemExit(f'{patch_path}: recorded patch missing')
+        if applied(patch_path):
+            continue
+        result = subprocess.run(['git', '-C', str(target), 'apply', str(patch_path.resolve())],
+                                capture_output=True, text=True)
+        if result.returncode:
+            raise SystemExit(f'{name} did not apply:\n{result.stderr}')
+    print('mesa patch series applied')
+
+
+def prepare_toolchain(framework):
+    """Create the venv and tools directories the Turnip build reads.
+
+    build-turnip-darwin.py prepends both to PATH and then calls
+    `.cache/mesa-venv/bin/meson` by absolute path, so they must exist before the
+    build starts:
+
+    * mesa-tools/bin needs GNU Bison 3 or newer: Mesa's ir3 parser passes
+      -Wcounterexamples, which Xcode's Bison 2.3 rejects.
+    * mesa-venv is a Python venv holding meson and ninja.
+
+    Nothing here is cached in the repo; it is toolchain, like the Mesa tree.
+    """
+    cache = framework / '.cache'
+    cache.mkdir(parents=True, exist_ok=True)
+
+    venv = cache / 'mesa-venv'
+    meson_bin = venv / 'bin/meson'
+    if not meson_bin.exists():
+        print(f'creating {venv}')
+        run([sys.executable, '-m', 'venv', str(venv)])
+        run([str(venv / 'bin/pip'), 'install', '--quiet', '--upgrade', 'pip'])
+        run([str(venv / 'bin/pip'), 'install', '--quiet', 'meson', 'ninja'])
+    else:
+        print(f'meson already at {meson_bin}')
+    if not meson_bin.exists():
+        raise SystemExit(f'{meson_bin} still missing after installing meson')
+
+    # Bison 3+ is taken from here before Xcode's. Prefer a system bison that is
+    # new enough; only build one when the runner does not have it.
+    tools_bin = cache / 'mesa-tools/bin'
+    tools_bin.mkdir(parents=True, exist_ok=True)
+    local_bison = tools_bin / 'bison'
+
+    def bison_ok(path):
+        out = subprocess.run([str(path), '--version'], capture_output=True, text=True)
+        if out.returncode != 0:
+            return False
+        text = out.stdout.splitlines()[0] if out.stdout else ''
+        digits = [int(p) for p in ''.join(c if c.isdigit() else ' ' for c in text).split()][:1]
+        return bool(digits) and digits[0] >= 3
+
+    if local_bison.exists() and bison_ok(local_bison):
+        print(f'bison 3 already at {local_bison}')
+    else:
+        system = shutil.which('bison')
+        if system and bison_ok(system):
+            print(f'using system bison at {system}')
+            symlink_or_copy(system, local_bison)
+        else:
+            # Xcode ships Bison 2.3, so a brew install is the portable route.
+            print('installing bison 3')
+            run(['brew', 'install', 'bison'], check=False)
+            found = shutil.which('bison')
+            candidates = [found] if found else []
+            for prefix in ('/opt/homebrew/opt/bison/bin/bison', '/usr/local/opt/bison/bin/bison'):
+                candidates.append(prefix)
+            for cand in candidates:
+                if cand and Path(cand).exists() and bison_ok(cand):
+                    symlink_or_copy(cand, local_bison)
+                    break
+            else:
+                raise SystemExit('no Bison 3 on this runner (Mesa ir3 needs >= 3)')
+
+    if not bison_ok(local_bison):
+        raise SystemExit(f'{local_bison} is not Bison 3 or newer')
+    print(f'toolchain ready: {tools_bin}, {venv}')
+
+
+def symlink_or_copy(src, dst):
+    if dst.exists() or dst.is_symlink():
+        dst.unlink()
+    try:
+        dst.symlink_to(src)
+    except OSError:
+        shutil.copy2(src, dst)
 
 
 if __name__ == '__main__':
