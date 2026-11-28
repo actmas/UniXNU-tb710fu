@@ -8,6 +8,8 @@
 - 后续进程另有 `SIGSEGV`。本轮后段显示计数停在 47，BR/BV 为 81、已提交到 83。超时累计 16 到 1024 的取样中，硬件 WPTR 与软件 WPTR 均为 `0x1f2e`，BR/BV RPTR 分别停在 `0x1e8f` 和 `0x1e87`，BR IB1 剩余 `0x2ac`。这段有别于启动阶段 IB 数值持续变化的短等待。未据此将后续队列停滞归为首次断言的原因。
 - 无人值守采集结束后，主机于 2026-11-29 04:39（上海时间）通过已打开的 COM5 请求 EDL，约 1.2 秒后 Windows 确认 `USB\VID_05C6&PID_9008` 在 COM3，随后独立复核通过。记录在 `edl-return.log`。主机脚本 `scripts/return-tb710fu-to-edl.ps1` 也支持已在 EDL 时直接返回验证结果。
 
+- 精确请求来自 `newTextureWithDescriptor:`，格式 115，`storageMode=3`、`usage=5`，宽高来自当前渲染目标，无 mipmap。`46186663109` 在断言前出现两次 `BoMap` 返回 `0xe00002c2`。固定 Turnip 色块测试会在 WindowServer 内另建 Vulkan 实例，该版本枚举会修改并关闭进程级 `dw.conn`，因此色块测试可能干扰正常连接。下一次自然路径使用默认抓帧包的 `gpu-trace=1`，关闭 `swaptest`，只跟踪 WindowServer 的 RGBA16Float 纹理创建拒绝和映射拒绝原因，以相同 PID、线程和时序关联。`wsabort-finding.txt` 与 `wsabort-selectors.txt` 保留了已核对的请求参数。
+
 ## 软件合成可行性与 GPU 停帧定位
 
 - 固定 UniXNU `0c1bac3d51a3009dca1708b15a5198f4b43d057a` 的 `sheng-mataht` 在 macOS 26.5 `25F71` 用同版本 SkyLight 和 QuartzCore 代码补丁实现了 CPU 合成桌面。`sheng` 的 macOS 27.3 `26C5035r` 对照在插件加载失败、缺少可用 Metal 设备后退出 `WindowServer`。TB710FU 的 pre-Metal 构建也有同一句断言。因此尚无把本板 `26C5035r` 直接切到软件合成的既有参数。`offline-legacy-cpu-present=1` 仍是 CPU 写屏和退休。

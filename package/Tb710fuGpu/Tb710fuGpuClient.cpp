@@ -34,6 +34,8 @@
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSMetaClass.h>
 #include <libkern/libkern.h>
+#include <kern/thread.h>
+#include <sys/proc.h>
 #include <pexpert/pexpert.h>
 #include <string.h>
 
@@ -42,15 +44,15 @@ extern "C" void flush_dcache64(addr64_t addr, unsigned count, int phys);
 namespace {
 const uint32_t kTunnelMagic = 0x4e544e4c;  /* 'NTNL' */
 const uint32_t kProbeMethod = 0xffffffffu;
-// NativeGpuTrace.h, sent by the pinned NativeTurnipSwapTest.h through Turnip.
+// NativeGpuTrace.h, used by NativeTurnipSwapTest and the Metal frontend through Turnip.
 const uint32_t kGpuTraceMethod = 0x7102u;
-struct SwapTestRecord {
+struct GpuProblemRecord {
     uint64_t sequence, us;
     uint32_t event, pid;
     uint64_t value0;
     char text[11 * sizeof(uint64_t)];  // NativeGpuTraceRecord::value[1..11]
 };
-static_assert(sizeof(SwapTestRecord) == 120, "NativeGpuTraceRecord wire size");
+static_assert(sizeof(GpuProblemRecord) == 120, "NativeGpuTraceRecord wire size");
 const uint64_t kMaxBoBytes = 128ull * 1024 * 1024;
 const unsigned kMaxBo = 32768;
 const unsigned kMaxMetadata = 64;
@@ -104,6 +106,7 @@ private:
     IOReturn setMetadata(const NativeAdrenoAbiMetadata &request);
     IOReturn getMetadata(const NativeAdrenoAbiMetadata &request, uint8_t *out);
     IOReturn createQueue(const NativeAdrenoAbiQueue &request, uint8_t *out);
+    bool takeBoMapRejectLog() const;
     IOReturn mapBo(const NativeAdrenoAbiBoMap &request, uint8_t *out);
     IOReturn importBo(const NativeAdrenoAbiBoImport &request, uint8_t *out);
     IOReturn submit(const NativeAdrenoAbiSubmit &request, uint8_t *out);
@@ -123,6 +126,9 @@ private:
     int32_t fVaSlot = -1;
     uint32_t fNotesPrinted = 0;
     bool fSwapTestEnabled = false;
+    int fTextureTracePid = 0;
+    uint64_t fTextureTraceThread = 0;
+    IOReturn reportGpuProblem(const uint8_t *input, uint32_t inSize, uint32_t outSize);
     bool ensureVaSlice(void);
     void releaseVaSlice(void);
 };
@@ -213,12 +219,8 @@ bool isSwapTestReport(const char *text)
     return consumeSwapNumber(text) && *text == '\0';
 }
 
-IOReturn reportSwapTest(const uint8_t *input, uint32_t inSize, uint32_t outSize)
+IOReturn reportSwapTest(const GpuProblemRecord &record)
 {
-    if (!input || inSize != sizeof(SwapTestRecord) || outSize != 0) return kIOReturnBadArgument;
-    SwapTestRecord record;
-    memcpy(&record, input, sizeof(record));
-    if (record.event != 65 || memcmp(record.text, "swap ", 5) != 0) return kIOReturnUnsupported;
     if (memchr(record.text, '\0', sizeof(record.text)) == nullptr || !isSwapTestReport(record.text)) {
         return kIOReturnBadArgument;
     }
@@ -309,6 +311,12 @@ bool AGXDeviceUserClient::initWithTask(task_t owningTask, void *securityID, UInt
     }
     uint32_t swapTest = 0;
     fSwapTestEnabled = PE_parse_boot_argn("swaptest", &swapTest, sizeof(swapTest)) && swapTest == 1;
+    uint32_t trace = 0;
+    if (PE_parse_boot_argn("gpu-trace", &trace, sizeof(trace)) && trace == 1) {
+        char name[32] = {};
+        proc_selfname(name, sizeof(name));
+        if (strcmp(name, "WindowServer") == 0) fTextureTracePid = proc_selfpid();
+    }
     fTask = owningTask;
     (void)type;
     fLock = IOLockAlloc();
@@ -548,29 +556,76 @@ IOReturn AGXDeviceUserClient::createQueue(const NativeAdrenoAbiQueue &request, u
     return kIOReturnSuccess;
 }
 
+bool AGXDeviceUserClient::takeBoMapRejectLog() const
+{
+    if (!fTextureTracePid || proc_selfpid() != fTextureTracePid) {
+        return false;
+    }
+    static uint32_t logged = 0;
+    return takeLogSlot(logged, 8);
+}
+
 IOReturn AGXDeviceUserClient::mapBo(const NativeAdrenoAbiBoMap &request, uint8_t *out)
 {
-    if (request.reserved || (request.permissions & ~3u) || !(request.permissions & 1u) ||
-        request.writeback > 1 || request.shareability < 2 || request.shareability > 3 ||
-        (request.iova & 0xfffull) != 0) {
-        return kIOReturnBadArgument;
+    // Distinguish stale handles and aperture mismatches from invalid ABI fields.
+    // The caller holds fLock. A failed lookup may name a slot that has since been reused.
+    auto reject = [&](const char *reason, IOReturn status) {
+        if (takeBoMapRejectLog()) {
+            const unsigned index = static_cast<unsigned>(request.handle & 0xffffu);
+            const Bo *bo = (fBo && index && index <= kMaxBo) ? &fBo[index - 1] : nullptr;
+            const bool fits = request.iova <= UINT32_MAX;
+            const auto tid = (unsigned long long)thread_tid(current_thread());
+            IOLog("TB710FU GPU: BoMap reject reason=%s status=0x%x pid=%d client=%llu "
+                  "iova=0x%x handle=0x%llx iova_fits32=%u tid=%llu\n",
+                  reason, (unsigned)status, fTextureTracePid, (unsigned long long)getRegistryEntryID(),
+                  fits ? static_cast<uint32_t>(request.iova) : 0u, (unsigned long long)request.handle,
+                  (unsigned)fits, tid);
+            IOLog("TB710FU GPU: BoMap detail tid=%llu slot_handle=0x%llx bytes=%llu used=%u mapped=%u imported=%u "
+                  "va_slot=%d va=%x+%x perm=%x wb=%u share=%u reserved=%x\n",
+                  tid, (unsigned long long)(bo ? bo->handle : 0), (unsigned long long)(bo ? bo->bytes : 0),
+                  bo ? bo->used : 0u, bo ? (unsigned)bo->mapped : 0u, bo ? (unsigned)bo->imported : 0u,
+                  fVaSlot, static_cast<uint32_t>(fVaStart), static_cast<uint32_t>(fVaSize), request.permissions,
+                  request.writeback, request.shareability, request.reserved);
+        }
+        return status;
+    };
+
+    if (request.reserved) {
+        return reject("reserved", kIOReturnBadArgument);
+    }
+    if ((request.permissions & ~3u) || !(request.permissions & 1u)) {
+        return reject("permissions", kIOReturnBadArgument);
+    }
+    if (request.writeback > 1) {
+        return reject("writeback", kIOReturnBadArgument);
+    }
+    if (request.shareability < 2 || request.shareability > 3) {
+        return reject("shareability", kIOReturnBadArgument);
+    }
+    if ((request.iova & 0xfffull) != 0) {
+        return reject("iova-alignment", kIOReturnBadArgument);
     }
     const int slot = slotFor(request.handle);
     if (slot < 0) {
-        return kIOReturnBadArgument;
+        return reject("handle-lookup", kIOReturnBadArgument);
     }
     if (!tb710fu_gpu_core_ring_ready()) {
-        return kIOReturnNotReady;
+        return reject("ring-not-ready", kIOReturnNotReady);
     }
     if (fBo[slot].mapped) {
-        return kIOReturnBusy;
+        return reject("already-mapped", kIOReturnBusy);
     }
     if (!ensureVaSlice()) {
-        return kIOReturnNoResources;
+        return reject("no-va-slice", kIOReturnNoResources);
     }
-    if (request.iova < fVaStart || request.iova + fBo[slot].bytes > fVaStart + fVaSize ||
-        request.iova + fBo[slot].bytes < request.iova) {
-        return kIOReturnBadArgument;
+    if (request.iova < fVaStart) {
+        return reject("below-aperture", kIOReturnBadArgument);
+    }
+    if (request.iova + fBo[slot].bytes < request.iova) {
+        return reject("iova-overflow", kIOReturnBadArgument);
+    }
+    if (request.iova + fBo[slot].bytes > fVaStart + fVaSize) {
+        return reject("above-aperture", kIOReturnBadArgument);
     }
     uint32_t permissions = request.permissions;
     if (fBo[slot].readOnly) {
@@ -580,7 +635,7 @@ IOReturn AGXDeviceUserClient::mapBo(const NativeAdrenoAbiBoMap &request, uint8_t
                                                         fBo[slot].bytes, permissions,
                                                         request.writeback, request.shareability);
     if (result != kIOReturnSuccess) {
-        return result;
+        return reject("core-map", result);
     }
     fBo[slot].iova = request.iova;
     fBo[slot].mapped = 1;
@@ -854,6 +909,48 @@ IOReturn AGXDeviceUserClient::timestamp(uint8_t *out)
 }
 
 
+IOReturn AGXDeviceUserClient::reportGpuProblem(const uint8_t *input, uint32_t inSize, uint32_t outSize)
+{
+    if (!fSwapTestEnabled && !fTextureTracePid) return kIOReturnUnsupported;
+    if (!input || inSize != sizeof(GpuProblemRecord) || outSize != 0) return kIOReturnBadArgument;
+    GpuProblemRecord record;
+    memcpy(&record, input, sizeof(record));
+    if (record.event != 65) return kIOReturnUnsupported;
+    if (fSwapTestEnabled && memcmp(record.text, "swap ", 5) == 0) return reportSwapTest(record);
+    if (!fTextureTracePid || proc_selfpid() != fTextureTracePid || record.value0 > 1) return kIOReturnUnsupported;
+
+    // noteProblem() serializes both parts and sends them on its own thread. It can
+    // send exactly 88 bytes without a NUL, including a one-part message of that length.
+    const uint64_t tid = thread_tid(current_thread());
+    const size_t length = strnlen(record.text, sizeof(record.text));
+    char text[sizeof(record.text) + 1];
+    for (size_t i = 0; i < length; ++i) {
+        const unsigned char ch = static_cast<unsigned char>(record.text[i]);
+        text[i] = ch >= 0x20 && ch <= 0x7e ? static_cast<char>(ch) : '?';
+    }
+    text[length] = '\0';
+    if (record.value0 == 0) {
+        __atomic_store_n(&fTextureTraceThread, 0, __ATOMIC_RELAXED);
+        static constexpr char prefix[] = "native-metal: texture (fmt 115 ";
+        if (strncmp(text, prefix, sizeof(prefix) - 1) != 0 || !strstr(text, " levels) refused:")) {
+            return kIOReturnUnsupported;
+        }
+        static uint32_t logged = 0;
+        if (!takeLogSlot(logged, 8)) return kIOReturnSuccess;
+        if (length == sizeof(record.text)) __atomic_store_n(&fTextureTraceThread, tid, __ATOMIC_RELAXED);
+    } else {
+        uint64_t owner = tid;
+        if (!tid || !__atomic_compare_exchange_n(&fTextureTraceThread, &owner, 0, false,
+                                                  __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+            return kIOReturnUnsupported;
+        }
+    }
+    IOLog("TB710FU GPU: texture-refusal pid=%d tid=%llu part=%u full=%u text=%s\n",
+          fTextureTracePid, (unsigned long long)tid, (unsigned)record.value0,
+          (unsigned)(length == sizeof(record.text)), text);
+    return kIOReturnSuccess;
+}
+
 IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *arguments,
                                             IOExternalMethodDispatch *dispatch, OSObject *target,
                                             void *reference)
@@ -862,6 +959,10 @@ IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector, IOExternalMethod
     (void)target;
     (void)reference;
     if (!arguments) {
+        if (selector == NativeAdrenoMethodBoMap && takeBoMapRejectLog()) {
+            IOLog("TB710FU GPU: BoMap reject reason=missing-arguments status=0x%x pid=%d client=%llu\n",
+                  (unsigned)kIOReturnBadArgument, fTextureTracePid, (unsigned long long)getRegistryEntryID());
+        }
         if (selector == NativeAdrenoMethodSubmit && takeSubmitRejectLog()) {
             IOLog("TB710FU GPU: Submit reject reason=missing-arguments\n");
         }
@@ -888,8 +989,7 @@ IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector, IOExternalMethod
         }
     }
     if (method == kGpuTraceMethod) {
-        if (!fSwapTestEnabled) return kIOReturnUnsupported;
-        return reportSwapTest(input ? input + payload : nullptr, inputSize - payload, outputSize);
+        return reportGpuProblem(input ? input + payload : nullptr, inputSize - payload, outputSize);
     }
     IOReturn ret = run(method, input ? input + payload : nullptr, inputSize - payload,
                        output, outputSize);
@@ -920,6 +1020,12 @@ IOReturn AGXDeviceUserClient::run(uint32_t method, const uint8_t *in, uint32_t i
         return kIOReturnUnsupported;
     }
     if (inSize != wantIn || outSize != wantOut || !plausible(in, inSize) || !plausible(out, outSize)) {
+        if (method == NativeAdrenoMethodBoMap && takeBoMapRejectLog()) {
+            IOLog("TB710FU GPU: BoMap reject reason=wire-arguments status=0x%x pid=%d client=%llu in=%u/%u out=%u/%u "
+                  "in_present=%u out_present=%u\n", (unsigned)kIOReturnBadArgument, fTextureTracePid,
+                  (unsigned long long)getRegistryEntryID(),
+                  inSize, wantIn, outSize, wantOut, (unsigned)(in != nullptr), (unsigned)(out != nullptr));
+        }
         if (method == NativeAdrenoMethodSubmit && takeSubmitRejectLog()) {
             IOLog("TB710FU GPU: Submit reject reason=wire-arguments in=%u/%u out=%u/%u "
                   "in_present=%u out_present=%u\n",
