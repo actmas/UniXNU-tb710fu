@@ -31,22 +31,19 @@ Verified: the frontend keeps its existing singleSample() MSAA collapse; only the
 storage-mode rewrite moved out of that branch, plus a one-shot stderr note so the
 downgrade is visible in the log without flooding it.
 diff --git a/drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm b/drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm
-index c955d67..2fa9891 100644
+index c955d67..048676f 100644
 --- a/drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm
 +++ b/drivers/AdrenoMetal/NativeBridgeMetalFrontend.mm
-@@ -1327,17 +1327,29 @@ static bool singleSample() {
+@@ -1327,6 +1327,8 @@ static bool singleSample() {
  static uint64_t packedSwizzle(MTLTextureSwizzleChannels s) {
   return (1ull<<32)|(uint64_t)s.red|((uint64_t)s.green<<8)|((uint64_t)s.blue<<16)|((uint64_t)s.alpha<<24);
  }
 +// One-shot note so the downgrade is visible in the log without flooding it.
 +static std::atomic<bool> gMemorylessTold{false};
  static bool textureDescriptor(MTLTextureDescriptor *d,NmbTextureDescriptor *out) {
-- if(!d)return false;
-- *out={(uint64_t)d.textureType,(uint64_t)d.pixelFormat,d.width,d.height,d.depth,d.mipmapLevelCount,d.sampleCount,d.arrayLength,(uint64_t)d.usage,(uint64_t)d.resourceOptions,
-+ if(!d)return false; *out={(uint64_t)d.textureType,(uint64_t)d.pixelFormat,d.width,d.height,d.depth,d.mipmapLevelCount,d.sampleCount,d.arrayLength,(uint64_t)d.usage,(uint64_t)d.resourceOptions,
-        textureRotation(d),textureFlag(d,"framebufferOnly"),textureFlag(d,"isDrawable"),packedSwizzle(d.swizzle)};
-  if(singleSample() && out->samples>1) {
-   out->samples=1;
+  if(!d)return false;
+  *out={(uint64_t)d.textureType,(uint64_t)d.pixelFormat,d.width,d.height,d.depth,d.mipmapLevelCount,d.sampleCount,d.arrayLength,(uint64_t)d.usage,(uint64_t)d.resourceOptions,
+@@ -1336,8 +1338,19 @@ static bool textureDescriptor(MTLTextureDescriptor *d,NmbTextureDescriptor *out)
    if(out->type==MTLTextureType2DMultisample)out->type=MTLTextureType2D;
    if(out->type==MTLTextureType2DMultisampleArray)out->type=MTLTextureType2DArray;
    // A preserved attachment may be copied to its resolve target after the pass.
