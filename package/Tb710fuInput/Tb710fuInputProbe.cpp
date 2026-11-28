@@ -209,11 +209,20 @@ bool is_kernel_pointer(const void *pointer)
 }
 
 IOReturn hid_new_report_descriptor(const void *self, IOMemoryDescriptor **out);
+const OSMetaClass *hid_get_meta_class(const void *self);
 
 /* Defined further down with the rest of the family plumbing; the runtime
  * metaclass needs both before then. */
 const OSMetaClass *find_meta_class(const char *name);
 bool ensure_hid_family(void);
+
+void install_hid_override(uint64_t *table, unsigned slot, void *function)
+{
+    void *raw = ptrauth_strip(function, ptrauth_key_function_pointer);
+    table[slot] = (uint64_t)(uintptr_t)ptrauth_sign_unauthenticated(
+        raw, ptrauth_key_function_pointer,
+        ptrauth_blend_discriminator(&table[slot], tb710fu_hid_slot_diversity[slot]));
+}
 
 bool adopt_vtable(::IOService *device, uint64_t *table, bool touch)
 {
@@ -240,17 +249,10 @@ bool adopt_vtable(::IOService *device, uint64_t *table, bool touch)
             ptrauth_blend_discriminator((void *)&table[index],
                                         tb710fu_hid_slot_diversity[index]));
     }
-    {
-        /* The family would otherwise dispatch into __cxa_pure_virtual: give
-         * newReportDescriptor an implementation that selects the descriptor
-         * by the device instance this probe started. */
-        const unsigned slot = TB710FU_HID_SLOT_NEW_REPORT_DESC;
-
-        table[slot] = (uint64_t)(uintptr_t)ptrauth_sign_unauthenticated(
-            (void *)&hid_new_report_descriptor, ptrauth_key_function_pointer,
-            ptrauth_blend_discriminator((void *)&table[slot],
-                                        tb710fu_hid_slot_diversity[slot]));
-    }
+    /* Expose the runtime metaclass and replace the family's pure virtual
+     * newReportDescriptor with the implementation for this probe. */
+    install_hid_override(table, TB710FU_HID_SLOT_GET_META_CLASS, (void *)&hid_get_meta_class);
+    install_hid_override(table, TB710FU_HID_SLOT_NEW_REPORT_DESC, (void *)&hid_new_report_descriptor);
     {
         void *vptr = ptrauth_sign_unauthenticated(
             (void *)table, ptrauth_key_cxx_vtable_pointer,
@@ -277,9 +279,10 @@ IOReturn submit_report(::IOService *device, uint64_t *table, IOBufferMemoryDescr
     if (!device || !table || !report || !bytes || length == 0u) return kIOReturnBadArgument;
     report->setLength(length);
     if (report->writeBytes(0, bytes, length) != length) return kIOReturnNoSpace;
-    function = ptrauth_auth_function((void *)(uintptr_t)table[slot], ptrauth_key_function_pointer,
-                                     ptrauth_blend_discriminator((void *)&table[slot],
-                                                                 tb710fu_hid_slot_diversity[slot]));
+    function = ptrauth_auth_and_resign(
+        (void *)(uintptr_t)table[slot], ptrauth_key_function_pointer,
+        ptrauth_blend_discriminator(&table[slot], tb710fu_hid_slot_diversity[slot]),
+        ptrauth_key_function_pointer, 0);
     if (!function) return kIOReturnNotPermitted;
     return ((HidReportFunction)function)(device, report, 0u /* kIOHIDReportTypeInput */, 0u);
 }
@@ -339,6 +342,11 @@ public:
 
 alignas(Tb710fuHidMetaClass) unsigned char gHidMetaStorage[sizeof(Tb710fuHidMetaClass)];
 const OSMetaClass *gHidMetaClass = nullptr;
+
+const OSMetaClass *hid_get_meta_class(const void *)
+{
+    return gHidMetaClass;
+}
 
 uintptr_t kernel_slide()
 {
