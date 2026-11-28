@@ -582,7 +582,11 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          'extern "C" uint64_t native_legacy_gop_sample_begin(uint32_t *,unsigned,const void *,uint64_t,uint64_t,\n'
          '    const volatile void *,uint64_t,uint64_t,uint32_t,uint32_t);\n'
          'extern "C" void native_legacy_gop_sample_end(uint64_t,uint64_t,const uint32_t *,const void *,uint64_t,uint64_t,uint32_t,\n'
-         '    const volatile void *,uint64_t,uint32_t,uint32_t);\n'),
+         '    const volatile void *,uint64_t,uint32_t,uint32_t);\n'
+         'extern "C" bool native_legacy_gop_frame_begin(const void *,uint64_t,uint64_t,\n'
+         '    const volatile void *,uint64_t,uint64_t,uint32_t,uint32_t);\n'
+         'extern "C" void native_legacy_gop_frame_abort(void);\n'
+         'extern "C" void native_legacy_gop_frame_end(uint64_t,uint32_t,const volatile void *,uint64_t,uint32_t,uint32_t);\n'),
         ('        uint64_t copyStart;__asm__ volatile("isb\\n\\tmrs %0, cntpct_el0":"=r"(copyStart));\n'
          '        uint64_t stored=UINT64_MAX;\n',
          '        const volatile void *scanout=reinterpret_cast<const volatile void *>(bootMapping->getVirtualAddress());\n'
@@ -590,18 +594,32 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '        const uint64_t sampleFrame=native_legacy_gop_sample_begin(sampledSource,64,sourcePixels,sourceBytes,\n'
          '            sourceStride,scanout,bootMapping->getLength(),video.v_rowBytes,width,height);\n'
          '        const uint64_t sampleTime=sampleFrame?nowUs():0;\n'
+         '        const bool captureFrame=native_legacy_gop_frame_begin(sourcePixels,sourceBytes,sourceStride,\n'
+         '            scanout,bootMapping->getLength(),video.v_rowBytes,width,height);\n'
+         '        const uint64_t captureTime=captureFrame?nowUs():0;\n'
          '        uint64_t copyStart;__asm__ volatile("isb\\n\\tmrs %0, cntpct_el0":"=r"(copyStart));\n'
          '        uint64_t stored=UINT64_MAX;\n'),
+        ('                sourceBytes,sourceStride,width,height)) {\n'
+         '                OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;\n'
+         '            }\n'
+         '            stored=length;\n',
+         '                sourceBytes,sourceStride,width,height)) {\n'
+         '                if(captureFrame)native_legacy_gop_frame_abort();\n'
+         '                OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnBadArgument,request,0);return;\n'
+         '            }\n'
+         '            stored=length;\n'),
         ('native_legacy_copy_timing_observed(copyEnd-copyStart,stored);}\n'
          '        OSSafeReleaseNULL(source);transferred=true;countFormat(8);\n',
          'native_legacy_copy_timing_observed(copyEnd-copyStart,stored);}\n'
          '        if(sampleFrame)native_legacy_gop_sample_end(sampleFrame,sampleTime,sampledSource,sourcePixels,\n'
          '            sourceStride,sourceOffset,native_legacy_surface_format(surface),scanout,video.v_rowBytes,width,height);\n'
+         '        if(captureFrame)native_legacy_gop_frame_end(captureTime,native_legacy_surface_format(surface),\n'
+         '            scanout,video.v_rowBytes,width,height);\n'
          '        OSSafeReleaseNULL(source);transferred=true;countFormat(8);\n'),
     )
     for before, after in sample_patches:
         if text.count(before) != 1:
-            raise SystemExit('NativeLegacyDisplay.cpp pixel-sampling patch anchor changed: ' + before.split('\n')[0])
+            raise SystemExit('NativeLegacyDisplay.cpp pixel-observation patch anchor changed: ' + before.split('\n')[0])
         text = text.replace(before, after, 1)
     return text
 

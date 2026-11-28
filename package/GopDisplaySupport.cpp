@@ -137,6 +137,70 @@ void unlockPixelSampleResult()
     __atomic_store_n(&gPixelSampleLocked, 0, __ATOMIC_RELEASE);
 }
 
+constexpr unsigned kFrameWidth = 120;
+constexpr unsigned kFrameHeight = 75;
+enum FrameState : uint32_t { kFrameIdle, kFrameArmed, kFrameCapturing, kFrameReady };
+uint32_t gFrameState;
+uint32_t gFrameCommandLock;
+struct FrameCapture {
+    uint64_t timeUs;
+    uint32_t id, format, width, height;
+    uint16_t source[kFrameHeight][kFrameWidth];
+    uint16_t scanout[kFrameHeight][kFrameWidth];
+};
+// Owned by the kernel-lifetime GOP service, allocated only by the first arm.
+FrameCapture *gFrameCapture;
+
+bool frameCaptureRequested()
+{
+    uint32_t requested = 0;
+    return PE_parse_boot_argn("tb710fu-gop-frame", &requested, sizeof(requested)) && requested == 1;
+}
+
+template <typename ReadPixel>
+void frameThumbnail(uint16_t (&image)[kFrameHeight][kFrameWidth], uint32_t width, uint32_t height,
+                    uint64_t stride, ReadPixel readPixel)
+{
+    for (unsigned y = 0; y < kFrameHeight; ++y) {
+        const uint64_t rowOffset = ((2u * y + 1u) * uint64_t(height) / (2u * kFrameHeight)) * stride;
+        for (unsigned x = 0; x < kFrameWidth; ++x) {
+            const uint64_t offset = rowOffset + ((2u * x + 1u) * uint64_t(width) / (2u * kFrameWidth)) * 4u;
+            const uint32_t pixel = readPixel(offset);
+            image[y][x] = uint16_t(((pixel >> 8) & 0xf800u) | ((pixel >> 5) & 0x07e0u) | ((pixel >> 3) & 0x001fu));
+        }
+    }
+}
+
+bool frameReadNumber(const char *&arg, uint32_t &value)
+{
+    if (*arg < '0' || *arg > '9') return false;
+    value = 0;
+    do {
+        const uint32_t digit = *arg++ - '0';
+        if (value > (UINT32_MAX - digit) / 10u) return false;
+        value = value * 10u + digit;
+    } while (*arg >= '0' && *arg <= '9');
+    return true;
+}
+
+bool frameReadArgs(const char *arg, uint32_t &id, bool &scanout, uint32_t &row)
+{
+    if (strncmp(arg, "read ", 5) != 0) return false;
+    arg += 5;
+    if (!frameReadNumber(arg, id) || *arg++ != ' ') return false;
+    scanout = strncmp(arg, "dst ", 4) == 0;
+    if (!scanout && strncmp(arg, "src ", 4) != 0) return false;
+    arg += 4;
+    return frameReadNumber(arg, row) && *arg == '\0' && row < kFrameHeight;
+}
+
+void frameCommandError(void (*emit)(const char *, size_t), const char *reason)
+{
+    char line[80];
+    const int bytes = snprintf(line, sizeof(line), "TB710FU FRAME error reason=%s\n", reason);
+    if (bytes > 0 && size_t(bytes) < sizeof(line)) emit(line, size_t(bytes));
+}
+
 /* The swap lifecycle counters live in the generated NativeLegacyDisplay
  * translation unit (extern "C" globals, so the same link unit resolves them):
  *   native_legacy_swapstat[0..15]  validated, kicks, in-flight, not-ready,
@@ -690,6 +754,121 @@ extern "C" void native_legacy_gop_sample_end(uint64_t frame, uint64_t timeUs, co
     gPixelSampleChangedFrames += sourceChanged;
     gPixelSampleMismatchFrames += scanoutMismatch;
     unlockPixelSampleResult();
+}
+
+extern "C" bool native_legacy_gop_frame_begin(const void *source, uint64_t sourceBytes, uint64_t sourceStride,
+    const volatile void *scanout, uint64_t scanoutBytes, uint64_t scanoutStride, uint32_t width, uint32_t height)
+{
+    if (__atomic_load_n(&gFrameState, __ATOMIC_RELAXED) != kFrameArmed ||
+        ((uintptr_t(scanout) | scanoutStride) & 3) != 0 ||
+        !pixelSampleLayout(source, sourceBytes, sourceStride, width, height) ||
+        !pixelSampleLayout(scanout, scanoutBytes, scanoutStride, width, height)) return false;
+
+    uint32_t expected = kFrameArmed;
+    if (!__atomic_compare_exchange_n(&gFrameState, &expected, kFrameCapturing, false,
+                                     __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return false;
+    const auto *bytes = static_cast<const uint8_t *>(source);
+    frameThumbnail(gFrameCapture->source, width, height, sourceStride, [bytes](uint64_t offset) {
+        uint32_t pixel;
+        memcpy(&pixel, bytes + offset, sizeof(pixel));
+        return pixel;
+    });
+    return true;
+}
+
+// The CPU copy's error path leaves the explicit request armed for a later swap.
+extern "C" void native_legacy_gop_frame_abort(void)
+{
+    __atomic_store_n(&gFrameState, kFrameArmed, __ATOMIC_RELEASE);
+}
+
+// Called after the scanout store barrier with the same validated mapping and geometry.
+extern "C" void native_legacy_gop_frame_end(uint64_t timeUs, uint32_t format,
+    const volatile void *scanout, uint64_t scanoutStride, uint32_t width, uint32_t height)
+{
+    const auto *bytes = static_cast<const volatile uint8_t *>(scanout);
+    frameThumbnail(gFrameCapture->scanout, width, height, scanoutStride, [bytes](uint64_t offset) {
+        return *reinterpret_cast<const volatile uint32_t *>(bytes + offset);
+    });
+    gFrameCapture->timeUs = timeUs;
+    gFrameCapture->format = format;
+    gFrameCapture->width = width;
+    gFrameCapture->height = height;
+    __atomic_store_n(&gFrameState, kFrameReady, __ATOMIC_RELEASE);
+}
+
+extern "C" void tb710fu_gop_frame_command(const char *arg, void (*emit)(const char *, size_t))
+{
+    if (!emit) return;
+    if (!arg) arg = "";
+    const bool arm = strcmp(arg, "arm") == 0;
+    const bool status = *arg == '\0' || strcmp(arg, "status") == 0;
+    uint32_t id = 0, row = 0;
+    bool scanout = false;
+    if (!arm && !status && !frameReadArgs(arg, id, scanout, row)) {
+        frameCommandError(emit, "syntax");
+        return;
+    }
+    const bool enabled = frameCaptureRequested();
+    if (!enabled && !arm && !status) {
+        frameCommandError(emit, "disabled");
+        return;
+    }
+    // Capture writes without this lock. The display publishes immutable buffers
+    // only when it sets Ready, and only the command path can rearm Ready.
+    if (__atomic_exchange_n(&gFrameCommandLock, 1, __ATOMIC_ACQUIRE)) {
+        frameCommandError(emit, "busy");
+        return;
+    }
+    uint32_t state = __atomic_load_n(&gFrameState, __ATOMIC_ACQUIRE);
+    char line[4 * kFrameWidth + 80];
+    int bytes = 0;
+    if (arm || status) {
+        if (arm && enabled && (state == kFrameIdle || state == kFrameReady)) {
+            if (!gFrameCapture) gFrameCapture = static_cast<FrameCapture *>(IOMallocZeroData(sizeof(FrameCapture)));
+            if (!gFrameCapture) {
+                __atomic_store_n(&gFrameCommandLock, 0, __ATOMIC_RELEASE);
+                frameCommandError(emit, "no-memory");
+                return;
+            }
+            if (++gFrameCapture->id == 0) ++gFrameCapture->id;
+            state = kFrameArmed;
+            __atomic_store_n(&gFrameState, state, __ATOMIC_RELEASE);
+        }
+        const char *name = !enabled ? "disabled" : state == kFrameIdle ? "idle" :
+                           state == kFrameArmed ? "armed" : state == kFrameCapturing ? "capturing" : "ready";
+        id = enabled && gFrameCapture ? gFrameCapture->id : 0;
+        if (state == kFrameReady && enabled) {
+            bytes = snprintf(line, sizeof(line), "TB710FU FRAME status state=%s id=%u w=%u h=%u "
+                             "us=%llu format=%08x source_w=%u source_h=%u\n", name, id, kFrameWidth, kFrameHeight,
+                             (unsigned long long)gFrameCapture->timeUs, gFrameCapture->format,
+                             gFrameCapture->width, gFrameCapture->height);
+        } else {
+            bytes = snprintf(line, sizeof(line), "TB710FU FRAME status state=%s id=%u w=%u h=%u\n",
+                             name, id, kFrameWidth, kFrameHeight);
+        }
+    } else if (state != kFrameReady || id != gFrameCapture->id) {
+        __atomic_store_n(&gFrameCommandLock, 0, __ATOMIC_RELEASE);
+        frameCommandError(emit, state != kFrameReady ? "not-ready" : "wrong-id");
+        return;
+    } else {
+        bytes = snprintf(line, sizeof(line), "TB710FU FRAME row id=%u side=%s y=%u data=", id, scanout ? "dst" : "src", row);
+        if (bytes > 0 && size_t(bytes) + kFrameWidth * 4 < sizeof(line)) {
+            const auto &pixels = scanout ? gFrameCapture->scanout[row] : gFrameCapture->source[row];
+            constexpr char hex[] = "0123456789abcdef";
+            for (const uint16_t pixel : pixels) {
+                line[bytes++] = hex[(pixel >> 12) & 15];
+                line[bytes++] = hex[(pixel >> 8) & 15];
+                line[bytes++] = hex[(pixel >> 4) & 15];
+                line[bytes++] = hex[pixel & 15];
+            }
+            line[bytes++] = '\n';
+        } else {
+            bytes = 0;
+        }
+    }
+    __atomic_store_n(&gFrameCommandLock, 0, __ATOMIC_RELEASE);
+    if (bytes > 0 && size_t(bytes) < sizeof(line)) emit(line, size_t(bytes));
 }
 
 extern "C" void native_legacy_retirement_observed(IOService *display)

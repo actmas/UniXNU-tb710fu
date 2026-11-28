@@ -4,6 +4,12 @@
 
 - 默认 GOP 的 `46173125163` 实机画面全黑。该轮后段日志记录 607 次 CPU 拷贝和退休，显式 blank swap 为 0。后续 Windows 仍枚举 `COM5`，但打开端口失败，未取得全黑反馈后的实时快照。
 - 设备层构建脚本在固定 UniXNU `NativeLegacyDisplay.cpp` 的 CPU 8 位拷贝前后加入 `tb710fu-gop-sample=1` 诊断。它读同一帧的源与 GOP 缓冲区，在原有写屏障后读取目标，COM5 `disp` 只输出四个区域的黑色、绿色、源变化与目标不匹配计数。GPU 提交参数校验拒绝每次启动最多记录四条具体分支，包含首个失败 IB 的范围与 BO 状态。布局检查 11 项、生成代码 7 项和 GPU 主机检查 135 项通过。
+- `0c507ef503a594616bcf448bdedf14b8a0e3e952` 原生构建 [46175637560](https://github.com/limingerf/UniXNU-tb710fu/actions/runs/46175637560)，严格预链接 [46176239066](https://github.com/limingerf/UniXNU-tb710fu/actions/runs/46176239066)。内核 143,147,008 B，SHA-256 `67826cb552ef6bdd2896c8292119448bf9dccae98e9c2db1f0ec7fa4bc237097`。artifact `15275656591`，ZIP SHA-256 `c57ac0f2d3e19e4feddab513234ed1bc79c5214bfb5d2b9de59b083e64e596cc`，固定 DarwinBoot 解析器通过。`out/pl16-46176239066-gop-sample-signed/` 的 AVB、FAT 读回及 B 槽刷入/重设通过，启动参数只新增 `tb710fu-gop-sample=1`。`vendor_boot.img` SHA-256 `7eb33debbf8f2df7692a4350df39c013024dc2e30a79b744f0e3b2d98bffb452`，`vbmeta.img` SHA-256 `fee813f9ad7583fef1a0b21e87d2174241d5eab6c0f181b813a85831067b6876`。
+- `46176239066` 第二轮启动拉起 `WindowServer`，第 48、64、80 帧各 64 个抽查点在 IOSurface 源和 GOP 目标中均为近黑，逐点匹配。前 9 次采样没有观察到源前后变化或目标不一致。此结果确认已抽查的黑色在 CPU 拷贝前已存在，仍需区分合成内容、表面布局和 GPU 写回可见性。该启动在累计至少 81 次退休后再次出现内核启动 banner，未捕获复位原因。
+
+## CDC 配对帧抓取
+
+- `tb710fu-gop-frame=1` 启用 `frame arm`、`frame status` 和逐行 `frame read`。下一次 CPU 8 位送显前采集源图，写屏障后采集 GOP 目标图，保存同次 swap 的两张 120×75 RGB565 缩略图。CDC 逐行读取内核中的固定大小缓冲，Windows 端可将串口记录解码成一对 PNG。该功能默认关闭，显式请求触发，抓到的是内存中的图像。
 
 ## GPU 运行期报告存储修复
 

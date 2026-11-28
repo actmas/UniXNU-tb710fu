@@ -39,9 +39,12 @@ def check_generated_display():
         'const void *sourcePixels=(const void *)(sourceAddress+sourceOffset);',
         'flush_dcache64((addr64_t)source->getVirtualAddress(),',
         'const uint64_t sampleFrame=native_legacy_gop_sample_begin(',
+        'const bool captureFrame=native_legacy_gop_frame_begin(',
         'if(!native_legacy_copy_pixels(',
+        'if(captureFrame)native_legacy_gop_frame_abort();',
         '__asm__ volatile("dsb sy"',
         'if(sampleFrame)native_legacy_gop_sample_end(',
+        'if(captureFrame)native_legacy_gop_frame_end(',
         'OSSafeReleaseNULL(source);transferred=true;countFormat(8);',
     )
     index = 0
@@ -51,7 +54,7 @@ def check_generated_display():
             break
         index += len(hook)
     if index == -1:
-        raise SystemExit('pixel sampling must surround the CPU copy and finish before the mappings are released')
+        raise SystemExit('pixel observation must surround the CPU copy and finish before the mappings are released')
     return len(required) + 1
 
 

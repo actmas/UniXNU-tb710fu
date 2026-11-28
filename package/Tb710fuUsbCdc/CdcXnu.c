@@ -57,6 +57,8 @@ extern void tb710fu_dump_procs(void)
  * port alive. */
 extern void tb710fu_gop_display_report(void)
     __attribute__((weak_import));
+extern void tb710fu_gop_frame_command(const char *arg, void (*emit)(const char *, size_t))
+    __attribute__((weak_import));
 /* Interactive shell verbs. They live in BootWatchdogPolicy.c, which is built
  * from a kern_exec.o.json record (BSD KPI, no IOKit). Keeping them weak means
  * CDC still links and enumerates if that archive is absent; the shell then
@@ -102,7 +104,7 @@ static char gRxLine[192];
 static char gRxArg[160];
 static unsigned gRxLen;
 /* Pending verb: 1=edl, 2=reboot, 3=bootloader, 4=recovery, 5=ps,
- * 6=help, 7=ls, 8=cat, 9=stat, 10=ioreg. */
+ * 6=help, 7=ls, 8=cat, 9=stat, 10=ioreg, 11=disp, 12=frame. */
 static unsigned gPendingCmd;
 
 static const char *gStage;
@@ -680,6 +682,7 @@ static void cdc_commit_log(void *context, uint64_t end)
  *                 + PSCI SYSTEM_RESET
  *   ps         -> dump active BSD processes (pid 1..256) to console/COM5
  *   disp       -> GopDisplay clients/frames/transfers/vsync/swap counters
+ *   frame      -> arm or read a pair of GOP diagnostic thumbnails
  *   help       -> list the verbs below
  *   ls <path>  -> VFS readdir of a mounted APFS/devfs volume
  *   cat <path> -> up to 4096 bytes of a regular file
@@ -704,7 +707,7 @@ static unsigned cdc_verb(const char *verb)
 {
     static const char *const names[] = {
         NULL, "edl", "reboot", "bootloader", "recovery", "ps",
-        "help", "ls", "cat", "stat", "ioreg", "disp"
+        "help", "ls", "cat", "stat", "ioreg", "disp", "frame"
     };
     for (unsigned id = 1u; id < sizeof(names) / sizeof(names[0]); ++id) {
         const char *name = names[id];
@@ -885,6 +888,7 @@ static void cdc_shell_help(void)
     cdc_log("TB710FU SHELL:   ioreg <text>    IORegistry services matching text\n");
     cdc_log("TB710FU SHELL:   ps              dump BSD processes\n");
     cdc_log("TB710FU SHELL:   disp            GopDisplay clients/frames/swap summary\n");
+    cdc_log("TB710FU SHELL:   frame           GOP capture: arm, status, read <id> <src|dst> <row>\n");
     cdc_log("TB710FU SHELL:   edl             3 s hands-free EDL reset\n");
     cdc_log("TB710FU SHELL:   reboot          PSCI SYSTEM_RESET\n");
     cdc_log("TB710FU SHELL:   bootloader      reboot into the bootloader\n");
@@ -924,6 +928,10 @@ static void cdc_exec_pending_cmd(void)
         cdc_log("TB710FU CDC: cmd=disp\n");
         if (tb710fu_gop_display_report) tb710fu_gop_display_report();
         else cdc_log("TB710FU SHELL: disp unavailable\n");
+        return;
+    } else if (cmd == 12u) {
+        if (tb710fu_gop_frame_command) tb710fu_gop_frame_command(gRxArg, tb710fu_cdc_log_tap_append);
+        else cdc_log("TB710FU FRAME error reason=unavailable\n");
         return;
     } else if (cmd >= 7u && cmd <= 10u) {
         const char *arg = gRxArg[0] != '\0' ? gRxArg : NULL;
