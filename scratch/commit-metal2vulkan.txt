@@ -1,0 +1,39 @@
+ci(gpu-addon): check out the pinned metal2vulkan translator too
+
+Run 46201347688 cleared the shader tools -- the log shows
+
+  PASS: smoke shaders compiled and validated -> build/turnip-smoke/NativeTurnipShaders.h
+
+and then failed on the next prerequisite input:
+
+  fatal: cannot change to '.../.cache/gpu-reference/metal2vulkan': No such file or directory
+  git -C .../metal2vulkan rev-parse HEAD -> non-zero
+
+build-adreno-metal-bridge.py builds drivers/AdrenoMetal/bridge/NativeMetalBridge.rs
+against that checkout, so it is another input the caller must materialise. The pin
+is in scripts/data/gpu-metal-vulkan-inputs.json under 'translator' (repository,
+commit 555b13d5, branch development, plus a digest per file). UniXNU's own
+build-boot-runtime.py checks it out with an init + depth-1 fetch + detached
+checkout, so prepare-mesa-work.py does the same and then verifies HEAD and the
+recorded file digests.
+
+Two bugs of mine found by running it:
+
+  * the series idempotency check tested each patch separately with
+    --reverse --check. The series overlaps, so once a later patch rewrites the same
+    lines an earlier patch's reverse check fails and a re-run applied it twice,
+    landing on 'offline-adreno-compiler-probe.patch did not apply'. It now proves
+    the series as a whole by reverse-applying all 23 in reverse order, which is what
+    mesa_patch_identity.py does.
+  * the digest comparison read raw bytes only. On Windows core.autocrlf converts
+    the checkout to CRLF and README.md hashed differently; normalising CRLF to LF
+    reproduces the pinned digest exactly. Both forms are accepted now, and CI
+    (macOS, autocrlf=false) takes the raw path anyway.
+
+prepare_toolchain() also returns early off macOS, since the venv layout and the
+Bison 3 check are Unix-only, so the rest of the preparation stays testable on a
+Windows host.
+
+Verified locally: mesa-work at 85fda3b3 with 23/23 patches, and metal2vulkan at
+555b13d5 with README.md, Cargo.toml and crates/metal2vulkan/src/device/policy.rs
+present and matching their pinned digests.

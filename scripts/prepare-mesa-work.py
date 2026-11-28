@@ -173,7 +173,89 @@ def main():
 
     apply_recorded_patches(args.framework, target, pins)
     prepare_toolchain(args.framework)
+    prepare_gpu_references(args.framework)
     return 0
+
+
+def prepare_gpu_references(framework):
+    """Check out the metal2vulkan translator the bridge build reads.
+
+    build-adreno-metal-bridge.py builds drivers/AdrenoMetal/bridge/NativeMetalBridge.rs
+    against the pinned translator and runs
+
+        git -C .cache/gpu-reference/metal2vulkan rev-parse HEAD
+
+    which fails on a fresh runner the same way the Mesa tree did. The pin lives in
+    scripts/data/gpu-metal-vulkan-inputs.json under 'translator', and UniXNU's own
+    build-boot-runtime.py checks it out with a depth-1 fetch, so the same shape is
+    used here.
+    """
+    pins_path = framework / 'scripts/data/gpu-metal-vulkan-inputs.json'
+    if not pins_path.is_file():
+        print(f'{pins_path} absent; skipping the gpu-reference checkouts')
+        return
+    data = json.loads(pins_path.read_text())
+    translator = data.get('translator')
+    if not translator:
+        print('no translator pin; skipping .cache/gpu-reference/metal2vulkan')
+        return
+
+    path = framework / '.cache/gpu-reference/metal2vulkan'
+    commit = translator['commit']
+    repo = translator.get('mirror') or translator['repository']
+
+    def head():
+        try:
+            out = subprocess.run(['git', '-C', str(path), 'rev-parse', 'HEAD'],
+                                 capture_output=True, text=True)
+        except OSError:
+            return None
+        return out.stdout.strip() if out.returncode == 0 else None
+
+    if head() == commit:
+        print(f'metal2vulkan already at {commit[:12]}')
+        return
+
+    if path.exists():
+        print(f'removing mismatched {path}')
+        for child in path.rglob('*'):
+            try:
+                child.chmod(0o700)
+            except OSError:
+                pass
+        shutil.rmtree(path, ignore_errors=True)
+    path.mkdir(parents=True, exist_ok=True)
+
+    print(f'fetch metal2vulkan {commit[:12]} from {repo}')
+    run(['git', '-C', path, 'init', '--quiet'])
+    if translator.get('mirror'):
+        run(['git', '-C', path, 'remote', 'add', 'origin', translator['mirror']])
+    run(['git', '-C', path, 'fetch', '--quiet', '--depth=1',
+         '--filter=blob:none', repo, commit])
+    run(['git', '-C', path, 'checkout', '--quiet', '--detach', 'FETCH_HEAD'])
+
+    if head() != commit:
+        raise SystemExit(f'{path} HEAD is {head()}, expected {commit}')
+
+    # The pin also records a digest per file; check the ones the bridge reads.
+    # Compare against both the raw bytes and the LF-normalised form: git converts
+    # line endings on checkout when core.autocrlf is set (Windows), while the pin is
+    # recorded over the repository content. CI is macOS and hits the raw path.
+    import hashlib
+    for rel, want in (translator.get('files') or {}).items():
+        target_file = path / rel
+        if not target_file.is_file():
+            raise SystemExit(f'{path}: pinned file missing: {rel}')
+        raw = target_file.read_bytes()
+        candidates = {
+            hashlib.sha256(raw).hexdigest(),
+            hashlib.sha256(raw.replace(b'\r\n', b'\n')).hexdigest(),
+        }
+        if want not in candidates:
+            raise SystemExit(f'{path}: {rel} digest {sorted(candidates)} '
+                             f'!= pinned {want}')
+    print(f'  metal2vulkan ready at {commit[:12]}, '
+          f'{len(translator.get("files") or {})} pinned files verified')
 
 
 def apply_recorded_patches(framework, target, pins):
@@ -198,13 +280,43 @@ def apply_recorded_patches(framework, target, pins):
         print('no recorded Mesa patch series; tree left at the pin')
         return
 
-    # Already applied? A patch whose reverse check passes is in the tree.
-    def applied(patch_path):
-        return subprocess.run(
-            ['git', '-C', str(target), 'apply', '--reverse', '--check', str(patch_path.resolve())],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+    # Is the series already in the tree? Checking patches individually is wrong here:
+    # the series overlaps, so an early patch's reverse check fails once a later patch
+    # has rewritten the same lines, and re-applying duplicates it. Test the series as
+    # a whole by reverse-applying it in reverse order; that only succeeds on the
+    # fully applied tree.
+    def series_applied():
+        scratch = framework / '.cache/.patch-probe'
+        if scratch.exists():
+            shutil.rmtree(scratch, ignore_errors=True)
+        scratch.mkdir(parents=True, exist_ok=True)
+        try:
+            # Copy the files the series touches, then reverse-apply the whole series.
+            touched = set()
+            import re
+            for name in recorded:
+                text = (framework / name).read_text()
+                touched.update(re.findall(r'^diff --git a/(\S+) b/\1$', text, re.M))
+            for rel in touched:
+                src = target / rel
+                if src.is_file():
+                    dst = scratch / rel
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    dst.write_bytes(src.read_bytes())
+            subprocess.run(['git', '-C', str(scratch), 'init', '--quiet'],
+                           check=True, capture_output=True)
+            for name in reversed(recorded):
+                r = subprocess.run(
+                    ['git', '-C', str(scratch), 'apply', '--reverse',
+                     str((framework / name).resolve())],
+                    capture_output=True, text=True)
+                if r.returncode != 0:
+                    return False
+            return True
+        finally:
+            shutil.rmtree(scratch, ignore_errors=True)
 
-    if all(applied(framework / p) for p in recorded):
+    if series_applied():
         print(f'mesa patch series already applied ({len(recorded)} patches)')
         return
 
@@ -213,12 +325,12 @@ def apply_recorded_patches(framework, target, pins):
         patch_path = framework / name
         if not patch_path.is_file():
             raise SystemExit(f'{patch_path}: recorded patch missing')
-        if applied(patch_path):
-            continue
-        result = subprocess.run(['git', '-C', str(target), 'apply', str(patch_path.resolve())],
+        result = subprocess.run(['git', '-C', str(target), 'apply',
+                                 str(patch_path.resolve())],
                                 capture_output=True, text=True)
         if result.returncode:
-            raise SystemExit(f'{name} did not apply:\n{result.stderr}')
+            raise SystemExit(f'{name} did not apply (the tree must be the bare pin '
+                             f'before the series):\n{result.stderr}')
     print('mesa patch series applied')
 
 
@@ -237,6 +349,14 @@ def prepare_toolchain(framework):
     """
     cache = framework / '.cache'
     cache.mkdir(parents=True, exist_ok=True)
+
+    if sys.platform != 'darwin':
+        # The venv layout the builders call (bin/pip, bin/meson) is Unix-only and so
+        # is the Bison 3 check. CI is macOS; skipping here keeps the rest of the
+        # preparation testable on a Windows host.
+        print(f'toolchain step skipped on {sys.platform} '
+              '(the builders only run on macOS)')
+        return
 
     venv = cache / 'mesa-venv'
     meson_bin = venv / 'bin/meson'
