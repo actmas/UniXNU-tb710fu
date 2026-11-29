@@ -202,12 +202,30 @@ def prepare_submodules(framework):
         print('no .gitmodules in the framework; skipping submodules')
         return
 
-    wanted = ['kits/AdrenoPM4', 'kits/AdrenoFirmware', 'kits/AdrenoMetal']
+    wanted = ['kits/AdrenoPM4', 'kits/AdrenoFirmware', 'drivers/GopFramebuffer']
     import re
     text = gitmodules.read_text()
     declared = set(re.findall(r'^\s*path\s*=\s*(\S+)', text, re.M))
-    # Also pick up anything under kits/ that the plugin build might compile.
-    targets = [p for p in wanted if p in declared]
+
+    # drivers/AdrenoMetal is the plugin itself; anything it reaches with a relative
+    # #include "../X/..." is another submodule that must be present. Scanning the
+    # headers is what catches drivers/GopFramebuffer:
+    #   GpuScanoutPresenter.h:16  #include "../GopFramebuffer/NativeGOPWire.h"
+    adreno_metal = framework / 'drivers/AdrenoMetal'
+    if adreno_metal.is_dir():
+        for header in adreno_metal.rglob('*'):
+            if header.suffix not in ('.h', '.hpp', '.mm', '.cpp', '.c'):
+                continue
+            try:
+                body = header.read_text(errors='replace')
+            except OSError:
+                continue
+            for rel in re.findall(r'#\s*include\s+"\.\./([A-Za-z0-9_]+)/', body):
+                candidate = f'drivers/{rel}'
+                if candidate in declared and candidate not in wanted:
+                    wanted.append(candidate)
+
+    targets = [p for p in dict.fromkeys(wanted) if p in declared]
     if not targets:
         print('no relevant submodule paths declared; skipping')
         return

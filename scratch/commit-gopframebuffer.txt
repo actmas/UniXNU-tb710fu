@@ -1,0 +1,26 @@
+ci(gpu-addon): derive the needed submodules from the plugin's own includes
+
+Run 46203877998 compiled AdrenoPM4 and got as far as compiling the plugin's
+scanout presenter, then:
+
+  drivers/AdrenoMetal/GpuScanoutPresenter.h:16:10: fatal error:
+  '../GopFramebuffer/NativeGOPWire.h' file not found
+
+drivers/GopFramebuffer is another submodule and was still an empty directory.
+
+Rather than keep appending names to a hard-coded list -- which is how AdrenoPM4,
+then GopFramebuffer each cost a round trip -- prepare_submodules() now also scans
+the AdrenoMetal sources for relative includes of the form
+
+  #include "../<Dir>/..."
+
+and adds drivers/<Dir> to the set to initialise when the framework declares it as a
+submodule. That is the actual dependency the compiler sees, so the next such header
+is caught before the build reaches it.
+
+Verified against the local framework: the scan derives drivers/GopFramebuffer from
+GpuScanoutPresenter.h, and all of kits/AdrenoPM4, kits/AdrenoFirmware and
+drivers/GopFramebuffer are declared in .gitmodules.
+
+Steps 1-7 of the workflow are green in every recent run; the remaining work is all
+inside step 8.
