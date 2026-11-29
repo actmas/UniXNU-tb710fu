@@ -1,0 +1,51 @@
+gpu: the addon must keep the firmware and bootshim entries
+
+Three flashes narrowed this down:
+
+  pl113  (a436ba3+14 kernel, 6-entry addon)  UEFI ran, kernel never started
+  pl114  (pl112 kernel,        6-entry addon)  UEFI ran, kernel never started
+  pl114  (pl112 kernel,       13-entry addon)  UEFI ran, kernel never started
+
+Because the second and third differ only in the addon, and both behaved the same,
+the addon contents are not what stops the kernel: swapping pl112's known kernel in
+did not help, and restoring the firmware/bootshim entries did not help either. That
+retires the "missing bootshim caused it" hypothesis I formed after the content diff
+below.
+
+What the diff did establish, and what is worth keeping:
+
+  pl86-combined.gpuaddon            13 entries  36,568,400 bytes
+    EFI/UniXNU/firmware/Adsp/adsp.mbn         34,793,816
+    EFI/UniXNU/firmware/Adsp/adsp_dtb.mbn         65,336
+    Gpu/Firmware/gen70900_{aqe,sqe,zap}          33,176 / 85,364 / 12,088
+    Gpu/Firmware/gmu_gen70900.bin                78,588
+    bootshim/apfs_boot_util                      51,600
+    GPUBundles/* (6)
+
+  gpu-addon-46205640765/gpuaddon.bin  6 entries  13,782,928 bytes
+    GPUBundles/* (6) only
+
+So the cloud build (macos-gpu-addon.yml without firmware_url) produces a
+plugin-only addon. Flashing that alone is known to be wrong, and the merge below
+fixes it regardless of whether it explains the current stall.
+
+scratch/merge-addon.py produces out/pl86-combined-memoryless.gpuaddon: every entry
+from the booted pl86 container, with only the six GPUBundles entries replaced by
+the fixed build. Two bugs of mine were found by verifying the result instead of
+trusting it:
+
+  * read_container passed the zlib-compressed slice as the entry body, so the
+    "merged" plugin came out at 10,644,629 bytes (the packed size) and the
+    memoryless string was absent.
+  * the header field order is (name_len, mode, raw_len, packed_len) and the bodies
+    are zlib; decompressing and asserting len(body) == raw_len is what caught it.
+
+After the fix the merged container reports:
+
+  container 36,242,000 bytes, 13 entries
+  bootshim raw 51,600 (matches the original)
+  plugin raw 21,972,576, memoryless fix PRESENT
+
+Device state after the third flash: no CDC, no EDL, nothing on the USB bus, screen
+showing the same UEFI AppleImage4 block ending in 'No POST boot-arg set.' and the
+QR-LOG line with ERR=0.
