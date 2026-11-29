@@ -1,0 +1,30 @@
+gpu: capture the mapped bytes from the mmap arm, where the page still exists
+
+pl112 on hardware reports `TB710FU DYLDPROBE HEAD: none` on every sample even
+though the ring shows a clean cycle:
+
+  OATN a=0x16f7b14b8 c=0x1b
+  FNCT a=0x19 b=0x61 c=0x0
+  MMAP a=0x500040002 c=0x1006e0000
+  MUNM a=0x1006e0000 b=0x4000
+
+The probe bodies run from unix_syscall()'s exit path, after the call has already
+returned. That makes the munmap arm useless for this purpose: by the time it runs,
+the mapping it was asked to drop is gone, so copyin cannot fail to fail. The earlier
+comment in that arm claimed the opposite ("read the mapping before it goes away"),
+which is not true from an exit hook.
+
+The mmap arm is where the bytes have to be taken: the mapping has just been created
+and cannot disappear until user space asks again. The page may not be resident yet,
+which is why an earlier attempt avoided this arm, but a fault there is recoverable
+while the munmap arm can only ever record nothing.
+
+The returned address is reassembled from both halves of uu_rval, the same way the
+MMAP record already does.
+
+Patch: 5042 bytes, 109 added, 0 removed, APPLY_CHECK_PASS.
+
+What this buys: HEAD is the 32 bytes dyld actually reads from its mapping. Comparing
+it against the file header already read with cat settles whether a 4 KiB-page kernel
+mapping exposes the cache the way its 16 KiB layout describes -- the open question
+since round 54.
