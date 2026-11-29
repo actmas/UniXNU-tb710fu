@@ -51,3 +51,5 @@
 0051-tb710fu-windowserver-abort-diag.patch
 0052-tb710fu-shared-region-map-trace.patch
 0053-tb710fu-dyld-cache-probe.patch
+0054-tb710fu-startup-fault-evidence.patch
+0055-tb710fu-windowserver-abort-owner.patch
