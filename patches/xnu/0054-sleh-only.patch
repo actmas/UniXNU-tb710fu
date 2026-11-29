@@ -1,0 +1,21 @@
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+index 31c4cc5..5aa198d 100644
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -551,9 +551,14 @@ __dead2 __unused
+ static void
+ arm64_implementation_specific_error(arm_saved_state_t *state, uint64_t esr, vm_offset_t far)
+ {
++#if DEVELOPMENT || DEBUG
++	panic_plain("Unhandled implementation specific error: esr 0x%llx far 0x%llx pc 0x%llx lr 0x%llx\n",
++	    (unsigned long long)esr, (unsigned long long)far,
++	    (unsigned long long)get_saved_state_pc(state), (unsigned long long)get_saved_state_lr(state));
++#else
+ #pragma unused (state)
+-	/* The syndrome and the address name the access the system refused (an external abort: memory another owner keeps). */
+ 	panic_plain("Unhandled implementation specific error: esr 0x%llx far 0x%llx\n", (unsigned long long)esr, (unsigned long long)far);
++#endif
+ }
+ 
+ #if CONFIG_KERNEL_INTEGRITY
+
