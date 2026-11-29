@@ -1,0 +1,64 @@
+gpu: the addon now builds, and the memoryless fix is inside it
+
+Run 46205640765 (head df60570) is the first green run of macos-gpu-addon.yml:
+
+  1 Set up job                                        success
+  2 Run actions/checkout@v4                           success
+  3 Framework at the pinned revision                  success
+  4 Adreno driver headers the userspace build reads   success
+  5 Pinned Mesa sources (prerequisite input)          success
+  6 Tools                                             success
+  7 Optional GPU firmware                             skipped
+  8 Build Turnip, the plugin bundle and the addon     success
+  9 Host wiring checks                                success
+ 10 Summary                                           success
+ 11 Run actions/upload-artifact@v4                    success
+
+Artifact tb710fu-gpu-addon, 13,782,928 bytes, id 15287609710.
+
+Contents (report.json, NGPUADD2 container, zlib per entry):
+
+  Info.plist                                    628 raw
+  MacOS/NativeAdrenoMetal                21,972,576 raw
+  MacOS/libvulkan_freedreno.dylib        17,478,272 raw
+  Resources/gpu-build.json                    2,311 raw
+  _CodeSignature/CodeResources                2,685 raw
+  NativeAdrenoMetal.publish                       2 raw
+
+Verified the patch actually shipped rather than only applying to source. The
+container is not greppable: bodies are zlib-compressed, so the 21.9 MB plugin sits
+inside a 13.8 MB blob. Unpacking with the NGPUADD2 layout from addon-add-dir.py and
+searching the decompressed plugin gives:
+
+  MEMORYLESS FIX PRESENT in
+  GPUBundles/NativeAdrenoMetal.bundle/Contents/MacOS/NativeAdrenoMetal
+  (1 occurrence)
+
+  context: ...rows %lu.framebufferOnly.isDrawable.
+           native-metal: memoryless textures are made private (no tile-only store)
+           ..native-metal: PVRTC textures are made RGB...
+
+That is the one-shot note from patches/adreno-metal/0002, sitting next to the
+existing PVRTC note exactly as the code is written, so the storage-mode rewrite
+compiled into the shipping binary.
+
+The addon was built for boot arguments gpu-addon=1 gpu-power=1 gpu-metal=1
+gpu-bundle-system=1 and carries cdhashes 21ccd4bd... and 63033561... .
+
+Not yet validated: nothing here ran on the tablet. The assertion this targets
+(MetalContext.mm:983 AddMemorylessTarget) needs a flash and a boot to confirm it no
+longer fires. The previous device state is pl112, whose boot stalled after the
+SystemCryptex mount on the last two captures.
+
+How the build got here, each run a different missing input:
+
+  46197595213  rev-parse HEAD -> 128          .cache/mesa-work absent
+  46199675786  tu_knl_darwin.cc missing       23 recorded Mesa patches unapplied
+  46200125968  run() got multiple 'check'     my helper
+  46200304148  meson: packaging/distutils     venv modules
+  46200651550  src/meson.build missing        sparse checkout levels
+  46200915110  glslc missing                  shader tools
+  46201347688  metal2vulkan missing           pinned translator
+  46202031129  kits/AdrenoPM4 missing         submodule never initialised
+  46203877998  drivers/GopFramebuffer missing submodule never initialised
+  46205640765  success
