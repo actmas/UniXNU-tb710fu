@@ -35,7 +35,7 @@ cd "$ROOT"
 python3 "$SCRATCH/package_pl16_data.py" \
   --run 46125126722 \
   --kernel "$KERNEL" \
-  --tag pl114-pl112-kernel-new-addon \
+  --tag pl115-pl112-kernel-merged-addon \
   --payload-mib 86 \
   --mem-size 0x140000000 \
   --trustcache "$ROOT/out/pl86.trustcache" \
@@ -43,4 +43,4 @@ python3 "$SCRATCH/package_pl16_data.py" \
   --live-checkpoints \
   --single-entry \
   --no-data-reset \
-  --extra-args "adsp=2 battery=1 usb-sdp-ma=2000 gpu-metal=1 gpu-power=9 gpu-addon=1 gpu-bundle-system=1 fb-half=2"
+  --extra-args "adsp=2 battery=1 usb-sdp-ma=2000 gpu-metal=1 gpu-power=9 gpu-addon=1 fb-half=2"
