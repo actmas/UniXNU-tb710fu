@@ -1,0 +1,31 @@
+gpu: drop strstr from the texture-trace gate; libkern has no strstr
+
+Run 46207587609 is the kernel build for the same commit as the green GPU addon, and
+it fails to compile:
+
+  package/Tb710fuGpu/Tb710fuGpuClient.cpp:935:64:
+  error: use of undeclared identifier 'strstr'
+
+<string.h> is already included at line 40, so this is not a missing header: XNU's
+libkern provides strncmp and strnlen but not strstr, which is why the identifier is
+undeclared inside the kext.
+
+The gate wants "starts with 'native-metal: texture (fmt 115 ' and ends with
+' levels) refused:'". Both halves are now strncmp comparisons, the second against
+the tail of the buffer:
+
+  const size_t prefixLen = sizeof(prefix) - 1;
+  const size_t suffixLen = sizeof(suffix) - 1;
+  bool tailOk = length >= suffixLen &&
+      strncmp(text + length - suffixLen, suffix, suffixLen) == 0;
+
+length comes from strnlen(record.text, ...) at line 925, so it is the length without
+the terminator and the pointer arithmetic stays inside text, whose NUL is written at
+text[length] on line 931.
+
+Behaviour is unchanged: the same strings must match at the same positions. The
+difference is that the tail is checked where it must be rather than searched for
+anywhere, which is also stricter than the strstr version.
+
+This is independent of the memoryless patch; it only unblocks building a kernel that
+matches the addon already built from this commit.

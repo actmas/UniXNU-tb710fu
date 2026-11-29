@@ -932,7 +932,14 @@ IOReturn AGXDeviceUserClient::reportGpuProblem(const uint8_t *input, uint32_t in
     if (record.value0 == 0) {
         __atomic_store_n(&fTextureTraceThread, 0, __ATOMIC_RELAXED);
         static constexpr char prefix[] = "native-metal: texture (fmt 115 ";
-        if (strncmp(text, prefix, sizeof(prefix) - 1) != 0 || !strstr(text, " levels) refused:")) {
+        static constexpr char suffix[] = " levels) refused:";
+        // libkern has strncmp but no strstr, so the tail match is done against the
+        // end of the string instead of searching for it.
+        const size_t prefixLen = sizeof(prefix) - 1;
+        const size_t suffixLen = sizeof(suffix) - 1;
+        bool tailOk = length >= suffixLen &&
+            strncmp(text + length - suffixLen, suffix, suffixLen) == 0;
+        if (strncmp(text, prefix, prefixLen) != 0 || !tailOk) {
             return kIOReturnUnsupported;
         }
         static uint32_t logged = 0;
