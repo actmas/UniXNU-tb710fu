@@ -1,3 +1,31 @@
+# Current status · 2026-11-30
+
+## 设备已回刷到 46180577254，实机确认进桌面；pl112 不是可用基线
+
+- 实机现象：loader 的苹果进度条完全不走，无 COM5，不自动复位。用户手动进 9008 后回刷 `out/pl16-46180577254-gop-frame-signed/`（`vendor_boot.img` SHA-256 `ea3ad376c13665041b4b614501c6c0f309a155e6e1b6f1214070eb6883dd9e0b`，`vbmeta.img` SHA-256 `1882afdb0574ff0f9c35de26f18f12b4b3baf698dccd15948d72b214722740bc`），只写 `vbmeta_b` 与 `vendor_boot_b`，`boot_b` 未动。Firehose 记录在同目录 `flash-20261130-reflash-elevated.log`。
+- 用户确认进桌面。COM5 在启动后约 2 分钟才枚举；`desktop-20261130-reflash.log` 记录 `launchd` 8 线程、120 进程、`loginwindow`(164)、`WindowServer`(168, 26 线程)，GPU `submits=152 br=153 bv=153`，GOP 送显 99 帧全部退休，`wait_fence timeout` 8 次，末尾 `ReportCrashService` 启动。随后通过 CDC `edl` 回到 9008（`cdc-to-edl-20261130.log`）。
+- 第一次刷写尝试失败：COM3 可打开但设备不发 Sahara Hello，对 Sahara Reset 不重新枚举，对 Hello Response 回 `END_IMAGE_TX status=0x0D`。原因是在此之前有其他进程打开过 COM3 消费了 Hello，Sahara 状态机停在等待 Hello Response。软件方式无法恢复，用户物理重进 9008 后一次成功。两次失败尝试都在 `configure` 之前停止，未写分区。教训：进 9008 后只有刷机脚本可以第一个打开 COM3。
+
+## pl116–pl121 全部建在错误基线上（pl112 内核卡 launchd）
+
+- 11-29 08:55 之后到 11-30 15:31 打的 pl113–pl121，除 pl118 外都用 `out/pl112/kernel.macho`（SHA-256 `ea656b68b178516c0f6583ab8fcf2699897db8ea5a8c3f94d4814098fb142546`，run 46145738121）。该内核在 `docs/HANDOFF_CURRENT_STATE.md` 中已明确记录为 launchd 停在 dyld 阶段（进程表仅 PID 1、`thr=1`，DYLDPROBE 循环），`scratch/pl112_full_211015.log` 再次确认。它能连 CDC、能挂到 AppCryptex，但永远不进用户态，因此不能作为任何对照的基线。
+- pl120 在 pl112 上加 `tb710fu-touch=3 tb710fu-gop-frame=1`，pl121 在 pl112上去掉 live-log 并加 `offline-legacy-*` 组。改变参数、换插件、关日志都不会让 launchd 过 dyld，这些实验无法得出关于 GPU 或显示的结论。
+- 11-29 00:41–04:34 的 `46165873876`–`46186663109` 六个内核（`c1e287d3`–`a3bcd8d`）都到了 `loginwindow` + `WindowServer`，是当前唯一可用的内核谱系。
+
+## 0054 不是 CDC 消失的原因（更正 11-29 的结论）
+
+- `docs/0054_CDC_REGRESSION.md` 把 pl118 无 CDC 归因于 `patches/xnu/0054-tb710fu-startup-fault-evidence.patch`。该补丁自 `c1e287d` 起一直在 `series` 中且内容未变，`46180577254` 与 `46186663109` 都是带着 0054 和 0055 构建的，CDC 均正常，`46180577254` 于 11-30 再次实测确认。`series` 不需要改成 `0054-sleh-only.patch`。
+- 签名基线同样排除：`46180577254` 与 pl119 的 `signing-report.json` 记录同一个 `source_vbmeta_sha256` `3fd43a5a…`，前者有 CDC。pl112-head 用 `57a9e9e2…` 也有 CDC。
+- pl113–pl121 无 CDC 的共同点只剩“11-29 08:55 之后经同一打包流程产出”。具体是 payload、trustcache、addon 容器还是设备状态，尚未分离。下一步对照必须一次只改一个变量，并且先用该流程重新打包 `46180577254` 的内核与原参数验证流程本身。
+
+## 代码状态
+
+- HEAD `0bd4e40`。相对最后进桌面的内核 `7edd0056`，`patches/xnu` 无变化；`package/Tb710fuGpu/` 多出纹理/映射拒绝追踪（`188b6d9`）与晚段停顿追踪（`a3bcd8d`），已随 `46186663109` 上过实机。
+- `patches/adreno-metal/0001-tb710fu-memoryless-attachments-become-private.patch`（`a9ff874`、`bd630e4`）针对 `MetalContext.mm:983` 的 `AddMemorylessTarget` 断言，CI 已能构建 addon（`.github/workflows/macos-gpu-addon.yml`、`scripts/prepare-mesa-work.py`），但没有在 CDC 正常的镜像上做过实机验证。
+- 无需回退的源码改动。被改坏的是实验与打包产物，不在仓库内。
+
+---
+
 # Current status · 2026-11-29
 
 ## WindowServer 临时渲染目标创建失败（实机）
