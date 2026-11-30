@@ -9,7 +9,7 @@
 ## pl116–pl121 全部建在错误基线上（pl112 内核卡 launchd）
 
 - 11-29 08:55 之后到 11-30 15:31 打的 pl113–pl121，除 pl118 外都用 `out/pl112/kernel.macho`（SHA-256 `ea656b68b178516c0f6583ab8fcf2699897db8ea5a8c3f94d4814098fb142546`，run 46145738121）。该内核在 `docs/HANDOFF_CURRENT_STATE.md` 中已明确记录为 launchd 停在 dyld 阶段（进程表仅 PID 1、`thr=1`，DYLDPROBE 循环），`scratch/pl112_full_211015.log` 再次确认。它能连 CDC、能挂到 AppCryptex，但永远不进用户态，因此不能作为任何对照的基线。
-- pl120 在 pl112 上加 `tb710fu-touch=3 tb710fu-gop-frame=1`，pl121 在 pl112上去掉 live-log 并加 `offline-legacy-*` 组。改变参数、换插件、关日志都不会让 launchd 过 dyld，这些实验无法得出关于 GPU 或显示的结论。
+- pl120 在 pl112 上加 `tb710fu-touch=3 tb710fu-gop-frame=1`，pl121 在 pl112上去掉 live-log 并加 `offline-legacy-*` 组。改变参数、换插件、关日志都不会让 launchd 过 dyld，这些实验无法得出关于 GPU 或显示的结论。补充：它们同时也缺 `/intc`（见下节），所以实机上连 CDC 都没有，根本没走到 launchd。
 - 11-29 00:41–04:34 的 `46165873876`–`46186663109` 六个内核（`c1e287d3`–`a3bcd8d`）都到了 `loginwindow` + `WindowServer`，是当前唯一可用的内核谱系。
 
 ## 0054 不是 CDC 消失的原因（更正 11-29 的结论）
@@ -17,6 +17,20 @@
 - `docs/0054_CDC_REGRESSION.md` 把 pl118 无 CDC 归因于 `patches/xnu/0054-tb710fu-startup-fault-evidence.patch`。该补丁自 `c1e287d` 起一直在 `series` 中且内容未变，`46180577254` 与 `46186663109` 都是带着 0054 和 0055 构建的，CDC 均正常，`46180577254` 于 11-30 再次实测确认。`series` 不需要改成 `0054-sleh-only.patch`。
 - 签名基线同样排除：`46180577254` 与 pl119 的 `signing-report.json` 记录同一个 `source_vbmeta_sha256` `3fd43a5a…`，前者有 CDC。pl112-head 用 `57a9e9e2…` 也有 CDC。
 - pl113–pl121 无 CDC 的共同点只剩“11-29 08:55 之后经同一打包流程产出”。具体是 payload、trustcache、addon 容器还是设备状态，尚未分离。下一步对照必须一次只改一个变量，并且先用该流程重新打包 `46180577254` 的内核与原参数验证流程本身。
+
+## 根因：基线 ADT 丢了 `/intc` GIC 节点（16:40–17:10 定案）
+
+- pl122（46180577254 内核 + memoryless 插件 addon + pl122 trustcache）刷入后同样进度条冻结、无 COM5。用 `scratch/compare-payloads.py` 逐文件比对 pl122 与原包的 payload：除 `kernel.macho.gpuaddon`、`kernel.macho.trustcache`、`unixnu.toml` 三个预期项外，**`kernel.macho.adt` 也不同**：原包 16872 B（`4ddf5bbb…`），pl122 16584 B（`f7d717dc…`）。`scratch/compare-adt.sh` 解析后差异只有根节点下的 `intc`（`arm,gic-v3`、`#interrupt-cells=3`、`interrupt-controller`、`redistributor-stride=0x10000`、`reg` 32 B）和 `ranges`。
+- 打包脚本从 `SOURCE_VENDOR` 的 payload 里取基准 ADT。基线目录 `out/live-checkpoints-44883138301-cdc-async-signed/` 现在的 `vendor_boot.img` 是 `a07f2549`（11-18 dual-live 包，44124706860），其 ADT 14264 B **无 `/intc`**；旁边的 `vendor_boot.img.orig-9cf7c32`（11-21 16:22 payload）ADT 14552 B **有 `/intc`**。目录 mtime 11-29 08:55:15 正是 pl113 打包前 30 秒；pl112-head（11-28）的 `source_vbmeta` 是 `57a9e9e2…`（即 `vbmeta.img.orig`），说明当时基线还是 9cf7c32 这对。结论：11-29 08:55 基线被换成 a07f2549 以通过 `tools/sign_kernel_probe_pair.py` 的白名单，此后每个镜像的 ADT 都没有中断控制器节点，UniXNU `ArmCpu::mapGic()` 返回 false，内核无中断、无定时器、无 IPI，CDC 永远起不来。这与 pl113–pl122 的现象逐一吻合，也解释了为什么换 addon、换内核、换参数都无效。
+- 修复：`tools/check_adt_identity.py` 新增 `interrupt controller node present` 硬断言（pl122 的 ADT FAIL，pl123 与原包 PASS），打包时缺节点直接终止。打包脚本（快照 `scratch/package_pl16_data.py`）新增 `--adt-vendor`，让 ADT 来自 9cf7c32 而签名仍用白名单内的 a07f2549 对；`scratch/assert-adt-delta.py` 证明新 ADT 相对 pl122 只多 GIC 节点与 `ranges`。
+- pl123 = pl122 + 该 ADT 修正，其余逐字节相同：`out/pl16-46180577254-pl123-memoryless-plugin-gic-signed/`，`vendor_boot.img` SHA-256 `b2a5b1e8438ac0b10352f750464c37f9a8ba5c81ca7a46fa583c6c75fcbd7f3d`，`vbmeta.img` SHA-256 `59000e733b041048ed8434baf2f78ea02fc2fd1827bd7830554b75cd030652eb`。**待刷**。
+
+## memoryless 插件本地验证（不涉及设备）
+
+- 容器 `out/pl86-combined-plugin-only.gpuaddon` 由 `scratch/swap-plugin-only.py` 生成：pl86 的 13 条目容器，只换 `Contents/MacOS/NativeAdrenoMetal`。新插件 21,972,576 B，含补丁的标记字符串 `memoryless textures are made private`。
+- 符号：pl86 插件 5022 个符号，新插件 799 个。`scratch/nlist-entries.py` 排除 Rust 私有泛型实例化后，C/ObjC/C++ 外部符号面 **359 vs 359，零缺失**；加载路径是 IOAcceleratorES → MetalPluginName → NSBundle principal class，`_OBJC_CLASS_$_NativeAdrenoMetalDevice` 在。少掉的 4227 个全是 `ash::vk::…::reserve_rehash` 一类 Rust 实例化，不是入口。
+- 签名：`scratch/cdhash.py` 从 LC_CODE_SIGNATURE 算 CDHash。pl86 插件 `661b9e7b…`，新插件 `63033561…`（`gpu-addon-46205640765/report.json` 里排第二；排第一的 `21ccd4bd…` 是 libvulkan 的）。两个签名的 blob 都正好到文件尾。`out/pl86.trustcache` 只含 `661b9e7b…/c40ca3b8…`，所以 pl122/pl123 用 `out/pl122.trustcache`（pl86 + `21ccd4bd…/63033561…`，`trust-append-module.py` 生成，SHA-256 `e9950c4c…`）。
+- 未更新项：容器内 `_CodeSignature/CodeResources`、`gpu-build.json`、`Info.plist` 仍是 pl86 的。二进制自身的内嵌签名与 trustcache 已覆盖，这两份文件是否被校验只能在实机上由“插件是否注册 AGXAccelerator”回答。
 
 ## 代码状态
 
