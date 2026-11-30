@@ -81,6 +81,7 @@ def inspect(blob, require_model):
     chosen_keys, chosen = [], {}
     arm_io_nodes = None
     product_props = 0
+    intc_nodes = []
     for child in children:
         child_name = name_of(child)
         if child_name == 'chosen':
@@ -88,8 +89,11 @@ def inspect(blob, require_model):
             chosen = {k: v for k, v in child[0] if k != 'name'}
         elif child_name == 'arm-io':
             arm_io_nodes = len(child[1])
+            intc_nodes += [c for c in child[1] if name_of(c) == 'intc']
         elif child_name == 'product':
             product_props = len([k for k, _ in child[0] if k != 'name'])
+        if child_name == 'intc':
+            intc_nodes.append(child)
 
     findings = []
 
@@ -123,6 +127,15 @@ def inspect(blob, require_model):
     # unixnu,adt-name nodes, so /arm-io has no hardware children yet.
     findings.append({'check': '/arm-io hardware nodes', 'result': 'INFO',
                      'detail': f'{arm_io_nodes} nodes (none exported by the board DTS)'})
+
+    # The GIC node is not optional. UniXNU ArmCpu::mapGic() returns false without
+    # it, the kernel then runs with no interrupt controller and never reaches
+    # CDC init -- on the device that is "Apple bar frozen, no COM5" (pl113..pl122,
+    # 2026-11-29/30, were all built from a baseline whose ADT had lost the node).
+    gic = [c for c in intc_nodes if b'arm,gic-v3' in dict(c[0]).get('compatible', b'')]
+    check(bool(gic), 'interrupt controller node present',
+          f'{len(gic)} arm,gic-v3 node(s)' if gic else
+          'MISSING: kernel boots without interrupts; refuse this ADT')
 
     return {'bytes': len(blob), 'sha256': sha(blob), 'model': model,
             'compatible': compatible, 'arm_io_nodes': arm_io_nodes,
