@@ -1502,7 +1502,7 @@ static unsigned gDisplayThreadStarted;
  * mount and launchd's dyld shared-cache pager window left IOSurfaceRoot=0 and
  * perturbed early launchd (intermittent stall/reboot right after "ASP: AMFI
  * pointer initialized"); every successful boot started the display late.
- * The display thread therefore also waits for this deadline (default 10 s
+ * The display thread therefore also waits for this deadline (default 60 s
  * after CDC start, tb710fu-gop-settle=<ms> overrides) before calling
  * native_tb710fu_gop_display_start(). 0 means "not armed yet". */
 static uint64_t gDisplaySafeStart;
@@ -1858,8 +1858,13 @@ void tb710fu_cdc_start(void)
      * before the worker exists, so even an instant host drain (or the
      * platform-failed path) cannot start GopDisplay before root mount and
      * launchd's dyld shared-cache pager window (see gDisplaySafeStart).
-     * tb710fu-gop-settle=<ms> overrides the 10 s default for debugging. */
-    uint32_t settle_ms = 10000u;
+     * pl134: the 10 s default was measured too short on this board. Six boots
+     * with tb710fu-gop-settle=10000 stalled inside launchd (procs=1, transfers
+     * =0, no "dyld cache mapped system-wide"), while the same images with
+     * =60000 reached WindowServer in 50 s, 91 s and 127 s. The pager window is
+     * simply longer than ten seconds here, so the default moves to 60 s;
+     * tb710fu-gop-settle=<ms> still overrides it either way. */
+    uint32_t settle_ms = 60000u;
     PE_parse_boot_argn("tb710fu-gop-settle", &settle_ms, sizeof(settle_ms));
     clock_interval_to_deadline(settle_ms, NSEC_PER_MSEC, &gDisplaySafeStart);
     thread_t worker = THREAD_NULL;

@@ -266,8 +266,58 @@ void copyOut(uint8_t *out, uint32_t outSize, const void *reply, uint32_t bytes)
     }
 }
 
-volatile uint32_t gClientVaBitmap = 0;
-const int32_t kMaxVaSlots = 9; /* slot 0 (WindowServer): [0x80000000,+1.75G), slots 1..8: [0x10000000,+128M each) (skips kernel 0x70000000) */
+/* The GPU address window is owned by a process, not by a connection.
+ *
+ * Turnip (tu_knl_darwin.cc) keeps one allocator per process and seeds it once,
+ * from the first device it creates, out of that device's GetDeviceInfo window.
+ * The kernel service, however, is opened again for every device (device_init
+ * closes the enumeration connection and opens its own), so a process can hold
+ * several connections at once.  Handing each connection its own slice made the
+ * two disagree: WindowServer allocated BOs inside the 1.75 GiB window it first
+ * learned about and then mapped them through a connection that had been given a
+ * 128 MiB slice, so mapBo answered "above-aperture" and the render server died
+ * on the spot (exit status 0xb, right after "BoMap detail ... va_slot=3").
+ *
+ * Every connection of one task now shares the slice of its process, and the
+ * slice is released when the last connection of that task closes. */
+struct VaSlice {
+    int pid;        /* owning process, 0 when the slice is free */
+    uint32_t refs;  /* connections of that process holding it */
+};
+const int32_t kMaxVaSlots = 16;
+VaSlice gClientVaSlices[kMaxVaSlots];
+IOLock *gClientVaTableLock = nullptr;
+
+/* Slot 0 keeps the wide window Mesa reaches for; the rest are 64 MiB each and
+ * stay below the 0x50000000 ceiling tb710fu_gpu_core_map_bo accepts. */
+void vaSliceRange(int32_t slot, uint64_t *start, uint64_t *size)
+{
+    if (slot == 0) {
+        *start = 0x80000000ull;
+        *size = 0x70000000ull;
+    } else {
+        *start = 0x10000000ull + static_cast<uint64_t>(slot - 1) * 0x04000000ull;
+        *size = 0x04000000ull;
+    }
+}
+
+IOLock *vaTableLock(void)
+{
+    IOLock *lock = __atomic_load_n(&gClientVaTableLock, __ATOMIC_ACQUIRE);
+    if (lock) {
+        return lock;
+    }
+    IOLock *fresh = IOLockAlloc();
+    if (!fresh) {
+        return nullptr;
+    }
+    if (__atomic_compare_exchange_n(&gClientVaTableLock, &lock, fresh, false,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        return fresh;
+    }
+    IOLockFree(fresh);
+    return lock;
+}
 }
 
 bool AGXDeviceUserClient::ensureVaSlice(void)
@@ -275,32 +325,60 @@ bool AGXDeviceUserClient::ensureVaSlice(void)
     if (fVaSlot >= 0) {
         return true;
     }
+    IOLock *lock = vaTableLock();
+    if (!lock) {
+        return false;
+    }
+    const int pid = proc_selfpid();
+    IOLockLock(lock);
     for (int32_t s = 0; s < kMaxVaSlots; ++s) {
-        const uint32_t bit = 1u << static_cast<uint32_t>(s);
-        if ((__atomic_fetch_or(&gClientVaBitmap, bit, __ATOMIC_ACQ_REL) & bit) == 0) {
-            fVaSlot = s;
-            if (s == 0) {
-                fVaStart = 0x80000000ull;
-                fVaSize = 0x70000000ull;
-            } else {
-                fVaStart = 0x10000000ull + static_cast<uint64_t>(s - 1) * 0x08000000ull;
-                fVaSize = 0x08000000ull;
+        if (gClientVaSlices[s].pid == pid) {
+            if (gClientVaSlices[s].refs == 0xffffffffu) {
+                continue;
             }
+            gClientVaSlices[s].refs++;
+            fVaSlot = s;
+            vaSliceRange(s, &fVaStart, &fVaSize);
+            IOLockUnlock(lock);
             return true;
         }
     }
+    for (int32_t s = 0; s < kMaxVaSlots; ++s) {
+        if (gClientVaSlices[s].pid == 0) {
+            gClientVaSlices[s].pid = pid;
+            gClientVaSlices[s].refs = 1;
+            fVaSlot = s;
+            vaSliceRange(s, &fVaStart, &fVaSize);
+            IOLockUnlock(lock);
+            IOLog("TB710FU GPU: va slice %d for pid %d [0x%llx,+0x%llx)\n",
+                  s, pid, (unsigned long long)fVaStart, (unsigned long long)fVaSize);
+            return true;
+        }
+    }
+    IOLockUnlock(lock);
     return false;
 }
 
 void AGXDeviceUserClient::releaseVaSlice(void)
 {
-    if (fVaSlot >= 0) {
-        const uint32_t bit = 1u << static_cast<uint32_t>(fVaSlot);
-        __atomic_fetch_and(&gClientVaBitmap, ~bit, __ATOMIC_ACQ_REL);
-        fVaSlot = -1;
-        fVaStart = 0;
-        fVaSize = 0;
+    if (fVaSlot < 0) {
+        return;
     }
+    IOLock *lock = vaTableLock();
+    if (lock) {
+        IOLockLock(lock);
+    }
+    if (fVaSlot < kMaxVaSlots && gClientVaSlices[fVaSlot].refs > 0) {
+        if (--gClientVaSlices[fVaSlot].refs == 0) {
+            gClientVaSlices[fVaSlot].pid = 0;
+        }
+    }
+    if (lock) {
+        IOLockUnlock(lock);
+    }
+    fVaSlot = -1;
+    fVaStart = 0;
+    fVaSize = 0;
 }
 
 bool AGXDeviceUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type,
