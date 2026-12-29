@@ -1,0 +1,25 @@
+Subject: [PATCH] unixnu: map uncached DRAM as Normal non-cacheable in wimg_to_pte
+
+Upstream-Ref: UniXNU/UniXNU#465
+
+Device-GRE faults on unaligned accesses on Cortex cores while Apple cores allow
+them (CoreGraphics filling a write-combined IOSurface can hit SIGBUS). Map all
+uncached DRAM pages (is_dram_addr(pa) || pa_valid(pa)) as Normal non-cacheable
+(CACHE_ATTRINDX_WRITECOMB), stacking cleanly after 0002-tb710fu-scanout-writecombine.
+
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -6052,6 +6052,11 @@ wimg_to_pte(unsigned int wimg, pmap_paddr_t pa)
+ 	if (tb710fu_scanout_pa(pa)) {
+ 		return TB710FU_SCANOUT_MEM_ATTR | ARM_PTE_NX | ARM_PTE_PNX;
+ 	}
+ #endif
++	const unsigned int type = wimg & VM_WIMG_MASK;
++	if ((type == VM_WIMG_IO || type == VM_WIMG_RT || type == VM_WIMG_POSTED || type == VM_WIMG_POSTED_REORDERED ||
++	    type == VM_WIMG_POSTED_COMBINED_REORDERED || type == VM_WIMG_WCOMB) && (is_dram_addr(pa) || pa_valid(pa))) {
++		return ARM_PTE_ATTRINDX(CACHE_ATTRINDX_WRITECOMB) | ARM_PTE_NX | ARM_PTE_PNX;
++	}
+ 
+ 	switch (wimg & (VM_WIMG_MASK)) {
+ 	case VM_WIMG_IO:

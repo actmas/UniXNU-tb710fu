@@ -1,0 +1,41 @@
+Subject: [PATCH] unixnu: fix pipe2 (#148) return ABI (use retval[0..1] instead of copyout)
+
+Upstream-Ref: UniXNU/UniXNU#428 (apple-oss-distributions/xnu xnu-12377)
+
+On macOS 27.3 (26C5035r), libsystem_kernel.dylib's pipe2 ARM64 stub uses
+the same register-return ABI as pipe (#42): `stp w0, w1, [x9]`. Writing via
+copyout() while leaving retval[0..1] at {0, 0} overwrites fildes[0..1] with
+{0, 0} and leaks both allocated descriptors (breaking Python os.pipe/subprocess).
+
+diff --git a/bsd/kern/sys_pipe.c b/bsd/kern/sys_pipe.c
+--- a/bsd/kern/sys_pipe.c
++++ b/bsd/kern/sys_pipe.c
+@@ -260,26 +260,12 @@
+  * fildes and applies O_CLOEXEC, O_CLOFORK and O_NONBLOCK to them.
+  */
+ int
+-pipe2(proc_t p, struct pipe2_args *uap, __unused int32_t *retval)
++pipe2(proc_t p, struct pipe2_args *uap, int32_t *retval)
+ {
+-	int32_t fds[2];
+-	int error;
+-
+ 	if (uap->flags & ~(O_CLOEXEC | O_CLOFORK | O_NONBLOCK)) {
+ 		return EINVAL;
+ 	}
+-	error = pipe_common(p, uap->flags, fds);
+-	if (error) {
+-		return error;
+-	}
+-	error = copyout(fds, uap->fildes, sizeof(fds));
+-	if (error) {
+-		kauth_cred_t p_cred = current_cached_proc_cred(p);
+-
+-		(void)close_nocancel(p, p_cred, fds[0]);
+-		(void)close_nocancel(p, p_cred, fds[1]);
+-	}
+-	return error;
++	return pipe_common(p, uap->flags, retval);
+ }
+ 
+ static int

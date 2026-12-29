@@ -7,3 +7,4 @@
 0005-tb710fu-workloop-and-pmap-batch.patch
 0006-tb710fu-verified-cryptex-auth.patch
 0007-tb710fu-cpu-idle.patch
+0008-unixnu-arm64-uncached-dram-normal.patch
