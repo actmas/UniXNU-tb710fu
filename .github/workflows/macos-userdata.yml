@@ -116,6 +116,10 @@ jobs:
               scripts/tests/tb710fu_vt_decode_check.m -o "$out/tb710fu-vt-decode-check"
             codesign --force --sign - "$out/tb710fu-vt-decode-check"
           fi
+          xcrun --sdk macosx clang -target arm64e-apple-macos27.0 -isysroot "$sdk" -O2 -Wall -Wextra -Werror \
+            -framework CoreFoundation -framework IOKit \
+            tools/tb710fu-mark-boot-ok.c -o "$out/tb710fu-mark-boot-ok"
+          codesign --force --sign - "$out/tb710fu-mark-boot-ok"
           python3 .work/UniXNU/scripts/addon-add-dir.py "$out/empty.bin" "$out/boot-shims.bin" "${entries[@]}"
           rm -f "$out/empty.bin"
           rm -rf "$fw"
@@ -270,7 +274,12 @@ jobs:
           WORK=$(cat .work/resolved-work.txt 2>/dev/null || true)
           if [ "${UPLOAD_ROOT_IMAGE:-false}" = "true" ] && [ -n "$WORK" ] \
              && [ -f "$WORK/userdata/userdata-root.img" ]; then
-            cp "$WORK/userdata/userdata-root.img" .work/artifacts/userdata-root.img
+            rm -rf .work/UniXNU/out/ipsw
+            mkdir -p .work/root-parts
+            split -b 4294967296 -a 2 "$WORK/userdata/userdata-root.img" .work/root-parts/userdata-root.img.part-
+            rm -f "$WORK/userdata/userdata-root.img"
+            shasum -a 256 .work/root-parts/userdata-root.img.part-* > .work/artifacts/userdata-root.parts.sha256
+            ls -lh .work/root-parts/
           fi
       - name: Upload private userdata evidence
         if: always()
@@ -279,6 +288,51 @@ jobs:
           name: tb710fu-macos-userdata-${{ github.run_id }}
           path: .work/artifacts/
           if-no-files-found: error
+          retention-days: 3
+      - name: Upload root image part aa
+        if: inputs.upload_root_image && success()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: tb710fu-root-part-aa-${{ github.run_id }}
+          path: .work/root-parts/userdata-root.img.part-aa
+          compression-level: 0
+          if-no-files-found: ignore
+          retention-days: 3
+      - name: Upload root image part ab
+        if: inputs.upload_root_image && success()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: tb710fu-root-part-ab-${{ github.run_id }}
+          path: .work/root-parts/userdata-root.img.part-ab
+          compression-level: 0
+          if-no-files-found: ignore
+          retention-days: 3
+      - name: Upload root image part ac
+        if: inputs.upload_root_image && success()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: tb710fu-root-part-ac-${{ github.run_id }}
+          path: .work/root-parts/userdata-root.img.part-ac
+          compression-level: 0
+          if-no-files-found: ignore
+          retention-days: 3
+      - name: Upload root image part ad
+        if: inputs.upload_root_image && success()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: tb710fu-root-part-ad-${{ github.run_id }}
+          path: .work/root-parts/userdata-root.img.part-ad
+          compression-level: 0
+          if-no-files-found: ignore
+          retention-days: 3
+      - name: Upload root image part ae
+        if: inputs.upload_root_image && success()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: tb710fu-root-part-ae-${{ github.run_id }}
+          path: .work/root-parts/userdata-root.img.part-ae
+          compression-level: 0
+          if-no-files-found: ignore
           retention-days: 3
 
   gpu-addon:

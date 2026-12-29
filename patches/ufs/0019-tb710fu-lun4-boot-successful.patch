@@ -19,12 +19,12 @@ index 0000000..1111111 100644
    void stop (IOService *provider) override;
  };
  
-@@ -1934,6 +1935,106 @@ extern "C" unsigned native_ufs_store_gpt_check (void)
+@@ -1934,6 +1935,115 @@ extern "C" unsigned native_ufs_store_gpt_check (void)
    return rootCrc32 (entries, gStoreGeometry.entryCount * 128) == gStoreGeometry.entriesCrc ? 0 : 5;
  }
  
-+// Mark Android A/B LUN4 boot_b partition entry as boot_successful (0x7F: active, prio=3, tries=7, successful=1).
-+// Strictly validates both primary and backup GPT headers, CRCs, identical entry tables, and active boot_b state.
++// Mark active Android A/B LUN4 boot_a/boot_b partition entry as boot_successful (0x7F: active, prio=3, tries=7, successful=1).
++// Strictly validates both primary and backup GPT headers, CRCs, identical entry tables, and unique active slot state.
 +// Returns 0 on success (or already 0x7F), positive error code on validation/IO failure.
 +extern "C" int native_ufs_mark_boot_b_successful (void)
 +{
@@ -72,24 +72,34 @@ index 0000000..1111111 100644
 +    if (rootCrc32 (bEntries, entriesBytes) != le32 (bhdr + 88)) { rc = 15; goto out; }
 +    if (memcmp (entries, bEntries, entriesBytes) != 0) { rc = 16; goto out; }
 +
-+    int foundIdx = -1;
-+    static const char kBootB[6] = { 'b', 'o', 'o', 't', '_', 'b' };
++    int idxA = -1, idxB = -1;
++    static const char kBootPrefix[5] = { 'b', 'o', 'o', 't', '_' };
 +    for (uint32_t i = 0; i < entryCount; ++i) {
 +      const uint8_t *e = entries + i * 128u;
 +      if (rd64 (e + 32) == 0) continue;
 +      bool match = true;
-+      for (unsigned k = 0; k < 6; ++k) {
-+        if (e[56 + 2 * k] != static_cast<uint8_t> (kBootB[k]) || e[57 + 2 * k] != 0) {
++      for (unsigned k = 0; k < 5; ++k) {
++        if (e[56 + 2 * k] != static_cast<uint8_t> (kBootPrefix[k]) || e[57 + 2 * k] != 0) {
 +          match = false;
 +          break;
 +        }
 +      }
-+      if (match && e[56 + 12] == 0 && e[57 + 12] == 0) {
-+        if (foundIdx >= 0) { rc = 17; goto out; }
-+        foundIdx = static_cast<int> (i);
++      if (match && e[57 + 10] == 0 && e[56 + 12] == 0 && e[57 + 12] == 0) {
++        if (e[56 + 10] == 'a') {
++          if (idxA >= 0) { rc = 17; goto out; }
++          idxA = static_cast<int> (i);
++        } else if (e[56 + 10] == 'b') {
++          if (idxB >= 0) { rc = 17; goto out; }
++          idxB = static_cast<int> (i);
++        }
 +      }
 +    }
-+    if (foundIdx < 0) { rc = 18; goto out; }
++    if (idxA < 0 && idxB < 0) { rc = 18; goto out; }
++    const bool actA = (idxA >= 0) && ((entries[static_cast<uint32_t> (idxA) * 128u + 54u] & 0x07u) == 0x07u);
++    const bool actB = (idxB >= 0) && ((entries[static_cast<uint32_t> (idxB) * 128u + 54u] & 0x07u) == 0x07u);
++    if (actA == actB) { rc = 19; goto out; }
++    const int foundIdx = actA ? idxA : idxB;
++    const char slotCh = actA ? 'a' : 'b';
 +
 +    const uint32_t flagOff = static_cast<uint32_t> (foundIdx) * 128u + 54u;
 +    const uint8_t oldFlag = entries[flagOff];
@@ -97,7 +107,6 @@ index 0000000..1111111 100644
 +      rc = 0;
 +      goto out;
 +    }
-+    if ((oldFlag & 0x07u) != 0x07u) { rc = 19; goto out; }
 +
 +    entries[flagOff] = 0x7Fu;
 +    const uint32_t newEcrc = rootCrc32 (entries, entriesBytes);
@@ -112,7 +121,7 @@ index 0000000..1111111 100644
 +    if (hostWrite4k (4, 1, 1, hdr, true) != kIOReturnSuccess) { rc = 21; goto out; }
 +    if (hostWrite4k (4, bEntriesLba, blocks, entries, true) != kIOReturnSuccess) { rc = 22; goto out; }
 +    if (hostWrite4k (4, altLba, 1, bhdr, true) != kIOReturnSuccess) { rc = 23; goto out; }
-+    IOLog ("NativeUfs: LUN4 boot_b marked successful (0x%02x -> 0x7f, ecrc=%08x)\n", oldFlag, newEcrc);
++    IOLog ("NativeUfs: LUN4 boot_%c marked successful (0x%02x -> 0x7f, ecrc=%08x)\n", slotCh, oldFlag, newEcrc);
 +  }
 +out:
 +  if (bEntries) IOFree (bEntries, 4096 * 4);
