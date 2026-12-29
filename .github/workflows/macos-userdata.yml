@@ -44,14 +44,20 @@ on:
         type: boolean
         required: false
         default: false
+      runner:
+        description: macOS hosted runner label for seed/userdata jobs (macos-26 or macos-15)
+        type: choice
+        options:
+          - macos-26
+          - macos-15
+        required: false
+        default: macos-26
 permissions:
   contents: read
   actions: read
 concurrency:
   group: tb710fu-macos-userdata
   cancel-in-progress: false
-env:
-  DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
 defaults:
   run:
     shell: bash
@@ -60,6 +66,8 @@ jobs:
     if: ${{ inputs.include_iris_firmware || (!inputs.build_data_seed && !inputs.build_root_image && !inputs.build_gpu_addon) }}
     runs-on: macos-26
     timeout-minutes: 15
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -133,7 +141,7 @@ jobs:
           retention-days: 7
   seed:
     if: ${{ inputs.build_data_seed }}
-    runs-on: macos-26
+    runs-on: ${{ inputs.runner || 'macos-26' }}
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -208,7 +216,7 @@ jobs:
 
   userdata:
     if: ${{ inputs.build_root_image }}
-    runs-on: macos-26
+    runs-on: ${{ inputs.runner || 'macos-26' }}
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -341,6 +349,7 @@ jobs:
     runs-on: macos-26
     timeout-minutes: 180
     env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
       HOMEBREW_NO_AUTO_UPDATE: 1
       HOMEBREW_NO_INSTALL_CLEANUP: 1
       HOMEBREW_NO_ENV_HINTS: 1
