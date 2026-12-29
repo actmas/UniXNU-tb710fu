@@ -278,6 +278,23 @@ jobs:
           work=$(cat .work/resolved-work.txt)
           python3 scripts/build-tb710fu-source-storage.py --tree "$work/tree" --framework .work/UniXNU
           cat "$work/tree/build/tb710fu-source-storage/build-report.json" >> "$GITHUB_STEP_SUMMARY"
+      - name: Build optional macOS companion apps (WiFiRegion + OPDTouchControl)
+        if: inputs.stage == 'prelink' || inputs.stage == 'ufs-integrated'
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          mkdir -p .work/artifacts/apps
+          if [ -f tools/tb710fu-wifi-region/build.sh ]; then
+            bash tools/tb710fu-wifi-region/build.sh
+            cp tools/tb710fu-wifi-region/out/WiFiRegion.zip .work/artifacts/apps/WiFiRegion.zip
+          fi
+          if [ -f tools/tb710fu-touch-suite/OPDTouchControl/build_and_install.sh ]; then
+            bash tools/tb710fu-touch-suite/OPDTouchControl/build_and_install.sh .work/opd-touch-out
+            ditto -c -k --keepParent --norsrc --noextattr --noqtn \
+              .work/opd-touch-out/OPDTouchControl.app .work/artifacts/apps/OPDTouchControl.zip
+          fi
+          ls -lh .work/artifacts/apps/
+          shasum -a 256 .work/artifacts/apps/* || true
       - name: Collect the selected logs and artifacts
         if: always()
         run: python3 tools/ci_kernel.py collect
